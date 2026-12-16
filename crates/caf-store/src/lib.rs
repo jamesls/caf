@@ -10,6 +10,9 @@
 //!   orphan checks; corruption regeneration, pattern classification
 //!   ([`CorruptionPattern`]), region merging, and structured reports
 //!   ([`VerificationReport`], [`Diagnostic`], [`CorruptionReport`]).
+//!   Read failures inside a store are reported as
+//!   [`Severity::Unreadable`] findings, and the rest of the store is
+//!   still verified.
 //! - Bounded parallel verification ([`Verifier::jobs`]): one global
 //!   worker budget shared by concurrent files and positional segment
 //!   readers within large files, with results collected back in sorted

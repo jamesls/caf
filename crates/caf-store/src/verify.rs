@@ -15,6 +15,21 @@
 //! Results are structured ([`VerificationReport`], [`Diagnostic`]); nothing
 //! here prints or renders.
 //!
+//! Read failures never stop a run. A data file that cannot be opened or
+//! read, a store directory that cannot be listed, and store metadata that
+//! cannot be read each become an [`UNREADABLE`](Severity::Unreadable)
+//! diagnostic, and every other file is still checked. A file whose header
+//! is valid but whose content cannot be read gets the same corruption
+//! analysis as a digest mismatch, with the bytes that fail again on a
+//! reread marked [`unreadable`](crate::CorruptionPattern::Unreadable).
+//! Checks that need what could not be read are skipped rather than
+//! guessed: an unlisted directory suppresses every orphan finding and any
+//! missing-parent or missing-tip finding for a path below it, and
+//! unreadable chain-tip markers suppress the orphan, missing-tip, and
+//! aggregate checks. A v3 file too large for the verifier to allocate its
+//! file ID state is not a read failure: its content is reported unchecked
+//! ([`Diagnostic::UncheckedContent`]) without being read.
+//!
 //! [`Verifier::jobs`] is a global verification-worker budget. The
 //! directory walk lists the root's subtrees concurrently. Contended
 //! stores use the file pipeline, where a slow file never holds back the
@@ -28,6 +43,7 @@
 
 use std::backtrace::Backtrace;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::convert::Infallible;
 use std::ffi::{OsStr, OsString};
 use std::fmt::{self, Display, Formatter};
 use std::io::{self, Read};
@@ -186,20 +202,26 @@ impl Verifier {
 
     /// Verifies the store and returns the structured report.
     ///
-    /// Diagnostics appear in deterministic order: per-file
-    /// findings in sorted data-file order (byte-wise on the path), then
-    /// orphaned files in the same order, missing chain tips in digest
-    /// order, then the chain-tip aggregate check. The order does not
-    /// depend on the [`Verifier::jobs`] count.
+    /// Diagnostics appear in deterministic order: an unreadable
+    /// chain-tip directory, then unlisted store directories (byte-wise on
+    /// the path), then per-file findings in sorted data-file order (also
+    /// byte-wise), orphaned files in the same order, missing chain tips in
+    /// digest order, and finally the chain-tip aggregate check. The order
+    /// does not depend on the [`Verifier::jobs`] count.
+    ///
+    /// Read failures are findings, not errors: an unreadable file,
+    /// directory, or metadata entry becomes a
+    /// [`Severity::Unreadable`] diagnostic and the run continues. See the
+    /// variants of [`Diagnostic`] for which checks each one skips.
     ///
     /// # Errors
     ///
     /// Returns a [`VerifyError`] when the store root has no
-    /// `.metadata/roots` directory, when a filesystem operation fails
-    /// (an unreadable file or directory, or a missing `.metadata/all`),
-    /// or when store directories nest deeper than the walk supports.
-    /// Detected corruption is never an error: it is reported through
-    /// [`VerificationReport::diagnostics`].
+    /// `.metadata/roots` directory, when checking for that directory fails
+    /// (so the path cannot be shown to be a store), or when store
+    /// directories nest deeper than the walk supports. Detected
+    /// corruption and read failures are never errors: they are reported
+    /// through [`VerificationReport::diagnostics`].
     pub fn verify(&self) -> Result<VerificationReport, VerifyError> {
         let roots_dir = self.root.join(METADATA_DIR).join(ROOTS_DIR);
         match self.env.metadata(&roots_dir) {
@@ -217,10 +239,28 @@ impl Verifier {
                 ));
             }
         }
-        let root_markers = read_marker_names(&self.env, &roots_dir)?;
-        let marker_set = marker_digests(&root_markers);
+        let mut diagnostics = Vec::new();
+        // Unknown marker names leave no basis for the orphan, missing-tip,
+        // or aggregate checks, so those are skipped below.
+        let root_markers = match read_marker_names(&self.env, &roots_dir) {
+            Ok(names) => Some(names),
+            Err(source) => {
+                diagnostics.push(Diagnostic::UnreadableMetadata {
+                    path: roots_dir,
+                    source,
+                });
+                None
+            }
+        };
+        let marker_set = root_markers.as_deref().map(marker_digests);
 
-        let files = collect_data_files(&self.env, &self.root, self.jobs)?;
+        let Walk { files, unlisted } = collect_data_files(&self.env, &self.root, self.jobs)?;
+        let unlisted_dirs: HashSet<PathBuf> = unlisted.iter().map(|dir| dir.path.clone()).collect();
+        diagnostics.extend(
+            unlisted.into_iter().map(|UnlistedDir { path, source }| {
+                Diagnostic::UnreadableDirectory { path, source }
+            }),
+        );
         let files_checked = files.len() as u64;
         let total_bytes = self.progress.as_ref().map(|_callback| {
             files.iter().fold(0_u64, |total, path| {
@@ -242,14 +282,20 @@ impl Verifier {
                     &mut scratch,
                     &analysis_memory,
                     &progress,
-                )?);
+                ));
             }
         } else {
-            self.validate_files_parallel(&files, &mut checks, &analysis_memory, &progress)?;
+            self.validate_files_parallel(&files, &mut checks, &analysis_memory, &progress);
         }
 
-        let mut diagnostics = checks.into_diagnostics(&marker_set, &self.root);
-        self.check_roots_aggregate(root_markers, &mut diagnostics)?;
+        diagnostics.append(&mut checks.into_diagnostics(
+            marker_set.as_ref(),
+            &self.root,
+            &unlisted_dirs,
+        ));
+        if let Some(root_markers) = root_markers {
+            self.check_roots_aggregate(root_markers, &mut diagnostics);
+        }
 
         Ok(VerificationReport {
             files_checked,
@@ -273,14 +319,14 @@ impl Verifier {
         checks: &mut StoreChecks,
         analysis_memory: &analysis::AnalysisMemory,
         progress: &ProgressTracker,
-    ) -> Result<(), VerifyError> {
+    ) {
         let jobs = self.jobs.get();
         let contended = parallel_verify::contended_prefix_len(files.len(), jobs);
 
         if contended > 0 {
-            self.validate_contended_files(&files[..contended], checks, analysis_memory, progress)?;
+            self.validate_contended_files(&files[..contended], checks, analysis_memory, progress);
         }
-        self.validate_tail_files(&files[contended..], checks, analysis_memory, progress)
+        self.validate_tail_files(&files[contended..], checks, analysis_memory, progress);
     }
 
     /// The file-level regime: fixed workers and no length planning. A
@@ -292,39 +338,40 @@ impl Verifier {
         checks: &mut StoreChecks,
         analysis_memory: &analysis::AnalysisMemory,
         progress: &ProgressTracker,
-    ) -> Result<(), VerifyError> {
-        pipeline::run(
+    ) {
+        // File validation reports every failure as a diagnostic, so no
+        // task can cancel the run.
+        let Ok(()) = pipeline::run(
             files.len(),
             self.jobs,
             || {
                 let mut scratch = parallel_verify::ScanBuffers::new();
                 move |index: usize| {
-                    self.validate_file(
+                    Ok::<_, Infallible>(self.validate_file(
                         files[index].clone(),
                         1,
                         &mut scratch,
                         analysis_memory,
                         progress,
-                    )
+                    ))
                 }
             },
             |outcome| checks.absorb(outcome),
-        )
+        );
     }
 
     /// Plans and runs the remaining files when the free lanes outnumber
-    /// them. Planning metadata failures deliberately give that path width
-    /// one and are retried by normal validation, preserving its existing
-    /// open/metadata error and sorted-error behavior.
+    /// them. A failed planning metadata read deliberately gives that file
+    /// width one; normal validation then reports the failure itself.
     fn validate_tail_files(
         &self,
         files: &[PathBuf],
         checks: &mut StoreChecks,
         analysis_memory: &analysis::AnalysisMemory,
         progress: &ProgressTracker,
-    ) -> Result<(), VerifyError> {
+    ) {
         if files.is_empty() {
-            return Ok(());
+            return;
         }
         let lengths: Vec<u64> = files
             .iter()
@@ -353,7 +400,7 @@ impl Verifier {
                 )
             }));
             let message = match result {
-                Ok(result) => TailMessage::Outcome { index, result },
+                Ok(outcome) => TailMessage::Outcome { index, outcome },
                 Err(payload) => TailMessage::Panic(payload),
             };
             let _ignored = sender.send(message);
@@ -377,8 +424,8 @@ impl Verifier {
             let mut panic_payload = None;
             for message in receiver {
                 match message {
-                    TailMessage::Outcome { index, result } => {
-                        outcomes.insert(index, result);
+                    TailMessage::Outcome { index, outcome } => {
+                        outcomes.insert(index, outcome);
                     }
                     TailMessage::Panic(payload) => {
                         if panic_payload.is_none() {
@@ -397,15 +444,17 @@ impl Verifier {
             checks.absorb(
                 outcomes
                     .remove(&index)
-                    .expect("every tail group returns an outcome unless it panics")?,
+                    .expect("every tail group returns an outcome unless it panics"),
             );
         }
-        Ok(())
     }
 
     /// Validates one data file and returns everything it contributes to
     /// the report. Self-contained per file, so serial and parallel runs
     /// produce identical outcomes.
+    ///
+    /// Never fails: a read error becomes an
+    /// [`Diagnostic::UnreadableFile`] finding for this file alone.
     #[expect(
         clippy::too_many_lines,
         reason = "one linear validation pipeline with shared early outcomes"
@@ -417,49 +466,45 @@ impl Verifier {
         scratch: &mut parallel_verify::ScanBuffers,
         analysis_memory: &analysis::AnalysisMemory,
         progress: &ProgressTracker,
-    ) -> Result<FileOutcome, VerifyError> {
-        let mut diagnostics = Vec::new();
+    ) -> FileOutcome {
         let Ok(digest_from_path) = parse_hash_from_path(&path) else {
-            diagnostics.push(Diagnostic::InvalidPathLayout { path: path.clone() });
-            // The preliminary scan counted this file's size in the byte
-            // total, so its bytes complete along with its file: a large
-            // stray file must not hold the reported bytes short of the
-            // total for the whole run.
-            if progress.enabled() {
-                let size = self
-                    .env
-                    .metadata(&path)
-                    .map_or(0, crate::env::Metadata::len);
-                progress.add_bytes(size);
-            }
-            progress.finish_file();
-            return Ok(FileOutcome {
+            self.complete_unread_file(&path, progress);
+            return FileOutcome {
                 record: FileRecord {
-                    path,
+                    path: path.clone(),
                     digest: None,
                     canonical_path: false,
                     parent: None,
                     format: None,
                 },
-                diagnostics,
-            });
+                diagnostics: vec![Diagnostic::InvalidPathLayout { path }],
+            };
         };
         let canonical_path = is_canonical_path(&path, &self.root, digest_from_path);
 
-        let mut file = self
-            .env
-            .open(&path)
-            .map_err(|source| VerifyError::io("opening a data file", &path, source))?;
-        let actual_size = file
-            .metadata()
-            .map_err(|source| VerifyError::io("reading data-file metadata", &path, source))?
-            .len();
+        let opened = self.env.open(&path).and_then(|file| {
+            let actual_size = file.metadata()?.len();
+            Ok((file, actual_size))
+        });
+        let (mut file, actual_size) = match opened {
+            Ok(opened) => opened,
+            Err(source) => {
+                self.complete_unread_file(&path, progress);
+                return unreadable_header_outcome(path, digest_from_path, canonical_path, source);
+            }
+        };
         let file_progress = FileProgress::new(progress, actual_size);
 
         let mut header_bytes = [0_u8; HEADER_SIZE];
-        let header_len = read_full(&mut file, &mut header_bytes)
-            .map_err(|source| VerifyError::io("reading a data-file header", &path, source))?;
+        let header_len = match read_full(&mut file, &mut header_bytes) {
+            Ok(header_len) => header_len,
+            Err(source) => {
+                file_progress.finish();
+                return unreadable_header_outcome(path, digest_from_path, canonical_path, source);
+            }
+        };
         file_progress.add_bytes(header_len as u64);
+        let mut diagnostics = Vec::new();
         let header = match Header::parse(&header_bytes[..header_len]) {
             Ok(header) => header,
             Err(source) => {
@@ -468,7 +513,7 @@ impl Verifier {
                     source,
                 });
                 file_progress.finish();
-                return Ok(FileOutcome {
+                return FileOutcome {
                     record: FileRecord {
                         path,
                         digest: Some(digest_from_path),
@@ -477,7 +522,7 @@ impl Verifier {
                         format: None,
                     },
                     diagnostics,
-                });
+                };
             }
         };
 
@@ -493,7 +538,7 @@ impl Verifier {
         // normally matches it, but this keeps a failed/stale planning
         // read from ever creating more lanes than the crossover allows.
         let width = width.min(parallel_verify::width_cap(actual_size));
-        let (actual_digest, content_matches) = hash_validated_file(
+        let identity = hash_validated_file(
             &mut file,
             &header,
             &header_bytes[..header_len],
@@ -501,10 +546,26 @@ impl Verifier {
             width,
             scratch,
             &file_progress,
-        )
-        .map_err(|source| VerifyError::io("reading a data file", &path, source))?;
-
-        if actual_digest != digest_from_path || !content_matches {
+        );
+        // `Ok` holds a mismatched identity; `Err`, the read error that
+        // left the identity unknown.
+        let failure = match identity {
+            Ok((actual_digest, true)) if actual_digest == digest_from_path => None,
+            Ok((actual_digest, _)) => Some(Ok(actual_digest)),
+            Err(IdentityFailure::Read(source)) => Some(Err(source)),
+            Err(IdentityFailure::Resources(source)) => {
+                // Nothing was read, so nothing about the bytes is suspect
+                // and an analysis reread could not explain the failure.
+                diagnostics.push(Diagnostic::UncheckedContent {
+                    path: path.clone(),
+                    source,
+                });
+                None
+            }
+        };
+        if let Some(failure) = failure {
+            // Either way the bytes are suspect: analysis rereads the file,
+            // compares what it can read, and marks what it cannot.
             let regions = analyze_mismatch(
                 &mut file,
                 &header,
@@ -512,18 +573,23 @@ impl Verifier {
                 self.analysis_chunk_size,
                 width,
                 analysis_memory,
-            )
-            .map_err(|source| VerifyError::io("analyzing a corrupted file", &path, source))?;
-            diagnostics.push(Diagnostic::DigestMismatch {
-                report: CorruptionReport {
+            );
+            let report = CorruptionReport {
+                path: path.clone(),
+                format: header.format(),
+                expected: digest_from_path,
+                actual: failure.as_ref().ok().copied(),
+                actual_size,
+                expected_size: header.file_length(),
+                content_seed: header.content_seed(),
+                regions,
+            };
+            diagnostics.push(match failure {
+                Ok(_) => Diagnostic::DigestMismatch { report },
+                Err(source) => Diagnostic::UnreadableFile {
                     path: path.clone(),
-                    format: header.format(),
-                    expected: digest_from_path,
-                    actual: actual_digest,
-                    actual_size,
-                    expected_size: header.file_length(),
-                    content_seed: header.content_seed(),
-                    regions,
+                    source,
+                    report: Some(report),
                 },
             });
         }
@@ -534,7 +600,7 @@ impl Verifier {
             Some(header.parent())
         };
         file_progress.finish();
-        Ok(FileOutcome {
+        FileOutcome {
             record: FileRecord {
                 path,
                 digest: Some(digest_from_path),
@@ -543,15 +609,32 @@ impl Verifier {
                 format: Some(header.format()),
             },
             diagnostics,
-        })
+        }
+    }
+
+    /// Completes the progress of a file whose content is never read.
+    ///
+    /// The preliminary scan counted this file's size in the byte total,
+    /// so its bytes complete along with its file: a large stray or
+    /// unopenable file must not hold the reported bytes short of the total
+    /// for the whole run.
+    fn complete_unread_file(&self, path: &Path, progress: &ProgressTracker) {
+        if progress.enabled() {
+            let size = self.env.metadata(path).map_or(0, crate::env::Metadata::len);
+            progress.add_bytes(size);
+        }
+        progress.finish_file();
     }
 
     /// Recomputes the chain-tip aggregate and compares `.metadata/all`.
+    ///
+    /// A `.metadata/all` that cannot be read, including one that is
+    /// missing, is reported as unreadable metadata.
     fn check_roots_aggregate(
         &self,
         mut root_markers: Vec<OsString>,
         diagnostics: &mut Vec<Diagnostic>,
-    ) -> Result<(), VerifyError> {
+    ) {
         root_markers.sort_unstable();
         let mut hasher = MetadataHasher::new();
         for name in &root_markers {
@@ -560,18 +643,59 @@ impl Verifier {
         let computed = hasher.finalize();
 
         let all_path = self.root.join(METADATA_DIR).join(ALL_FILE);
-        let stored = self.env.read(&all_path).map_err(|source| {
-            VerifyError::io("reading the chain-tip aggregate", &all_path, source)
-        })?;
-        if stored != computed.to_hex().as_bytes() {
-            diagnostics.push(Diagnostic::RootsMismatch {
+        match self.env.read(&all_path) {
+            Ok(stored) => {
+                if stored != computed.to_hex().as_bytes() {
+                    diagnostics.push(Diagnostic::RootsMismatch {
+                        path: all_path,
+                        stored,
+                        computed,
+                    });
+                }
+            }
+            Err(source) => diagnostics.push(Diagnostic::UnreadableMetadata {
                 path: all_path,
-                stored,
-                computed,
-            });
+                source,
+            }),
         }
-        Ok(())
     }
+}
+
+/// The outcome for a data file that could not be opened or whose header
+/// could not be read.
+///
+/// The file is present, so it still satisfies its children's parent links
+/// and its own chain-tip marker. Its parent link is unknown, so that
+/// parent may be reported as an orphan, exactly as for an invalid header.
+fn unreadable_header_outcome(
+    path: PathBuf,
+    digest_from_path: Digest,
+    canonical_path: bool,
+    source: io::Error,
+) -> FileOutcome {
+    FileOutcome {
+        record: FileRecord {
+            path: path.clone(),
+            digest: Some(digest_from_path),
+            canonical_path,
+            parent: None,
+            format: None,
+        },
+        diagnostics: vec![Diagnostic::UnreadableFile {
+            path,
+            source,
+            report: None,
+        }],
+    }
+}
+
+/// Why a file's identity could not be computed.
+enum IdentityFailure {
+    /// The verifier could not allocate the state the identity needs.
+    /// Nothing was read.
+    Resources(io::Error),
+    /// Reading the file failed.
+    Read(io::Error),
 }
 
 /// Computes the version-specific identity and strict-content result.
@@ -583,7 +707,7 @@ fn hash_validated_file(
     width: usize,
     scratch: &mut parallel_verify::ScanBuffers,
     progress: &FileProgress<'_>,
-) -> io::Result<(Digest, bool)> {
+) -> Result<(Digest, bool), IdentityFailure> {
     match header.format() {
         Format::V2 => {
             let digest = if width >= 2 {
@@ -595,18 +719,23 @@ fn hash_validated_file(
                     scratch.block.resize(BLOCK_SIZE, 0);
                 }
                 hash_whole_file(file, header_bytes, &mut scratch.block, Some(progress))
-            }?;
+            }
+            .map_err(IdentityFailure::Read)?;
             Ok((digest, true))
         }
         Format::V3 => {
+            let leaves =
+                parallel_verify::v3_leaves(actual_size).map_err(IdentityFailure::Resources)?;
             let result = parallel_verify::hash_v3_file(
                 file,
                 header,
                 actual_size,
+                leaves,
                 width.max(1),
                 scratch,
                 Some(progress),
-            )?;
+            )
+            .map_err(IdentityFailure::Read)?;
             Ok((result.digest, result.content_matches))
         }
     }
@@ -619,7 +748,7 @@ fn analyze_mismatch(
     chunk_size: NonZeroUsize,
     width: usize,
     memory: &analysis::AnalysisMemory,
-) -> io::Result<Vec<analysis::CorruptionRegion>> {
+) -> Vec<analysis::CorruptionRegion> {
     if width >= 2 {
         analysis::analyze_parallel(file, header, actual_size, chunk_size, width, memory)
     } else {
@@ -628,10 +757,7 @@ fn analyze_mismatch(
 }
 
 enum TailMessage {
-    Outcome {
-        index: usize,
-        result: Result<FileOutcome, VerifyError>,
-    },
+    Outcome { index: usize, outcome: FileOutcome },
     Panic(Box<dyn std::any::Any + Send>),
 }
 
@@ -688,10 +814,19 @@ impl StoreChecks {
     /// references it and it is not a chain tip. Files outside the
     /// layout have no digest and are always orphans. Marker names are
     /// compared as exact lowercase hex.
+    ///
+    /// `markers` is `None` when the marker names could not be read, and
+    /// `unlisted` holds the store directories that could not be listed.
+    /// A check runs only when what it needs is known: an unlisted
+    /// directory might hold a file's child or the parent and tip that it
+    /// lacks, so it suppresses every orphan finding and any missing parent
+    /// or tip below it, and unknown markers suppress the orphan and
+    /// missing-tip checks.
     fn into_diagnostics(
         mut self,
-        marker_set: &HashSet<Digest>,
+        markers: Option<&HashSet<Digest>>,
         store_root: &Path,
+        unlisted: &HashSet<PathBuf>,
     ) -> Vec<Diagnostic> {
         let records: HashMap<Digest, Option<Format>> = self
             .outcomes
@@ -704,37 +839,43 @@ impl StoreChecks {
                 Some((record.digest?, record.format))
             })
             .collect();
-        let chain_findings = self.chain_findings(store_root, &records);
+        let chain_findings = self.chain_findings(store_root, &records, unlisted);
         let mut diagnostics = Vec::new();
         for (outcome, finding) in self.outcomes.iter_mut().zip(chain_findings) {
             diagnostics.append(&mut outcome.diagnostics);
             diagnostics.extend(finding);
         }
-        for outcome in self.outcomes {
-            let record = outcome.record;
-            let is_referenced = match record.digest {
-                Some(digest) => self.referenced.contains(&digest) || marker_set.contains(&digest),
-                None => false,
-            };
-            if !is_referenced {
-                diagnostics.push(Diagnostic::OrphanedFile { path: record.path });
+        let Some(markers) = markers else {
+            return diagnostics;
+        };
+        if unlisted.is_empty() {
+            for outcome in self.outcomes {
+                let record = outcome.record;
+                let is_referenced = match record.digest {
+                    Some(digest) => self.referenced.contains(&digest) || markers.contains(&digest),
+                    None => false,
+                };
+                if !is_referenced {
+                    diagnostics.push(Diagnostic::OrphanedFile { path: record.path });
+                }
             }
         }
         // Zero marks an empty generation run, not a missing data file.
-        let mut missing_tips: Vec<Digest> = marker_set
+        let mut missing_tips: Vec<(Digest, PathBuf)> = markers
             .iter()
-            .copied()
             .filter(|tip| !tip.is_zero() && !records.contains_key(tip))
+            .map(|&tip| (tip, hash_to_path(store_root, tip)))
+            .filter(|(_tip, tip_path)| !is_below_any(tip_path, unlisted))
             .collect();
-        missing_tips.sort_unstable();
-        for tip in missing_tips {
+        missing_tips.sort_unstable_by_key(|&(tip, _)| tip);
+        for (tip, tip_path) in missing_tips {
             diagnostics.push(Diagnostic::MissingChainTip {
                 path: store_root
                     .join(METADATA_DIR)
                     .join(ROOTS_DIR)
                     .join(tip.to_hex()),
                 tip,
-                tip_path: hash_to_path(store_root, tip),
+                tip_path,
             });
         }
         diagnostics
@@ -748,11 +889,14 @@ impl StoreChecks {
     /// without a redundant metadata syscall, `PathBuf` construction, or
     /// full-path hash per child. Only records at their canonical path
     /// enter the map, so another accepted path that decodes to the same
-    /// digest can never stand in for the parent.
+    /// digest can never stand in for the parent. A parent whose path lies
+    /// below an `unlisted` directory may exist unseen, so it is never
+    /// reported missing.
     fn chain_findings(
         &self,
         store_root: &Path,
         records: &HashMap<Digest, Option<Format>>,
+        unlisted: &HashSet<PathBuf>,
     ) -> Vec<Option<Diagnostic>> {
         self.outcomes
             .iter()
@@ -760,10 +904,14 @@ impl StoreChecks {
                 let record = &outcome.record;
                 let parent = record.parent?;
                 let Some(parent_format) = records.get(&parent) else {
+                    let parent_path = hash_to_path(store_root, parent);
+                    if is_below_any(&parent_path, unlisted) {
+                        return None;
+                    }
                     return Some(Diagnostic::MissingParent {
                         path: record.path.clone(),
                         parent,
-                        parent_path: hash_to_path(store_root, parent),
+                        parent_path,
                     });
                 };
                 match (record.format, *parent_format) {
@@ -793,6 +941,24 @@ impl StoreChecks {
 fn is_canonical_path(path: &Path, root: &Path, digest: Digest) -> bool {
     path.strip_prefix(root)
         .is_ok_and(|relative| relative == hash_to_relpath(digest))
+}
+
+/// Returns `true` when `path` lies strictly below one of `dirs`.
+///
+/// Each of `path`'s ancestors is looked up, so the cost is bounded by
+/// the path's depth rather than by how many directories failed to list.
+/// Paths compare by whole components, and every walked path and every
+/// computed store path starts from the same store root.
+///
+/// `path` itself is not one of its ancestors. A directory at a data
+/// file's exact path means the file is not there, so a missing parent or
+/// chain tip at that path is still reported.
+fn is_below_any(path: &Path, dirs: &HashSet<PathBuf>) -> bool {
+    !dirs.is_empty()
+        && path
+            .ancestors()
+            .skip(1)
+            .any(|ancestor| dirs.contains(ancestor))
 }
 
 /// Returns `true` when a metadata failure means "nothing usable is
@@ -831,10 +997,8 @@ fn hash_whole_file(
 }
 
 /// Reads the chain-tip marker names from `.metadata/roots`.
-fn read_marker_names(env: &Env, roots_dir: &Path) -> Result<Vec<OsString>, VerifyError> {
-    let entries = env
-        .read_dir(roots_dir)
-        .map_err(|source| VerifyError::io("listing the chain-tip markers", roots_dir, source))?;
+fn read_marker_names(env: &Env, roots_dir: &Path) -> io::Result<Vec<OsString>> {
+    let entries = env.read_dir(roots_dir)?;
     Ok(entries.into_iter().map(DirEntry::into_file_name).collect())
 }
 
@@ -851,52 +1015,87 @@ fn marker_digests(names: &[OsString]) -> HashSet<Digest> {
         .collect()
 }
 
-/// Returns every data file under `root` in byte-wise path order.
+/// What the directory walk found below the store root.
+#[derive(Debug, Default)]
+struct Walk {
+    /// Every file found.
+    files: Vec<PathBuf>,
+    /// Every directory whose listing failed; nothing below it was seen.
+    unlisted: Vec<UnlistedDir>,
+}
+
+impl Walk {
+    fn append(&mut self, other: &mut Self) {
+        self.files.append(&mut other.files);
+        self.unlisted.append(&mut other.unlisted);
+    }
+}
+
+/// A store directory that could not be listed.
+#[derive(Debug)]
+struct UnlistedDir {
+    path: PathBuf,
+    source: io::Error,
+}
+
+/// Returns every data file under `root`, and every directory that could
+/// not be listed, each in byte-wise path order.
 ///
 /// The walk uses an explicit worklist, never recursion, so store
 /// nesting cannot translate into stack depth; directories deeper than
-/// [`MAX_WALK_DEPTH`] produce a structured error. With more than one
-/// job, the root's subdirectories are walked concurrently.
-fn collect_data_files(
-    env: &Env,
-    root: &Path,
-    jobs: NonZeroUsize,
-) -> Result<Vec<PathBuf>, VerifyError> {
-    let mut files = if jobs == NonZeroUsize::MIN {
+/// [`MAX_WALK_DEPTH`] produce a structured error. A directory whose
+/// listing fails is recorded and skipped, and the walk continues. With
+/// more than one job, the root's subdirectories are walked concurrently.
+fn collect_data_files(env: &Env, root: &Path, jobs: NonZeroUsize) -> Result<Walk, VerifyError> {
+    let mut found = if jobs == NonZeroUsize::MIN {
         walk(env, vec![(root.to_path_buf(), 0)])?
     } else {
         walk_parallel(env, root, jobs.get())?
     };
-    files.sort_unstable_by(|a, b| {
-        a.as_os_str()
-            .as_encoded_bytes()
-            .cmp(b.as_os_str().as_encoded_bytes())
-    });
-    Ok(files)
+    found
+        .files
+        .sort_unstable_by(|a, b| path_bytes(a).cmp(path_bytes(b)));
+    found
+        .unlisted
+        .sort_unstable_by(|a, b| path_bytes(&a.path).cmp(path_bytes(&b.path)));
+    Ok(found)
+}
+
+fn path_bytes(path: &Path) -> &[u8] {
+    path.as_os_str().as_encoded_bytes()
 }
 
 /// Walks `pending` (directory, depth below the store root) depth-first
-/// and returns the files found, in walk order.
-fn walk(env: &Env, mut pending: Vec<(PathBuf, usize)>) -> Result<Vec<PathBuf>, VerifyError> {
-    let mut files = Vec::new();
+/// and returns what it found, in walk order.
+fn walk(env: &Env, mut pending: Vec<(PathBuf, usize)>) -> Result<Walk, VerifyError> {
+    let mut found = Walk::default();
     while let Some((dir, depth)) = pending.pop() {
-        list_dir(env, &dir, depth, &mut files, &mut pending)?;
+        list_dir(env, &dir, depth, &mut found, &mut pending)?;
     }
-    Ok(files)
+    Ok(found)
 }
 
 /// Lists the directory `dir` at `depth` below the store root, adding its
-/// files to `files` and its subdirectories to `pending`.
+/// files to `found` and its subdirectories to `pending`. A listing
+/// failure records `dir` as unlisted.
 fn list_dir(
     env: &Env,
     dir: &Path,
     depth: usize,
-    files: &mut Vec<PathBuf>,
+    found: &mut Walk,
     pending: &mut Vec<(PathBuf, usize)>,
 ) -> Result<(), VerifyError> {
-    let entries = env
-        .read_dir(dir)
-        .map_err(|source| VerifyError::io("listing a store directory", dir, source))?;
+    let entries = match env.read_dir(dir) {
+        Ok(entries) => entries,
+        Err(source) => {
+            found.unlisted.push(UnlistedDir {
+                path: dir.to_path_buf(),
+                source,
+            });
+            return Ok(());
+        }
+    };
+    let files = &mut found.files;
     for entry in entries {
         let file_type = entry.file_type();
         if file_type.is_symlink() {
@@ -936,11 +1135,13 @@ fn list_dir(
 /// same order and each keeps its own result. The error returned is the
 /// first one in serial order: exactly the one a single-job walk reports,
 /// without listing any directory twice. After an error, subtrees not yet
-/// claimed come later in serial order and are skipped.
-fn walk_parallel(env: &Env, root: &Path, jobs: usize) -> Result<Vec<PathBuf>, VerifyError> {
-    let mut files = Vec::new();
+/// claimed come later in serial order and are skipped. Unlisted
+/// directories are findings, not errors, so every subtree is walked
+/// unless the nesting bound is exceeded.
+fn walk_parallel(env: &Env, root: &Path, jobs: usize) -> Result<Walk, VerifyError> {
+    let mut found = Walk::default();
     let mut subtrees = Vec::new();
-    list_dir(env, root, 0, &mut files, &mut subtrees)?;
+    list_dir(env, root, 0, &mut found, &mut subtrees)?;
 
     let next_claim = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
@@ -984,15 +1185,15 @@ fn walk_parallel(env: &Env, root: &Path, jobs: usize) -> Result<Vec<PathBuf>, Ve
     // walked subtree in serial order with no gaps before an error.
     walked.sort_unstable_by_key(|&(claim, _)| claim);
     for (_claim, result) in walked {
-        files.append(&mut result?);
+        found.append(&mut result?);
     }
-    Ok(files)
+    Ok(found)
 }
 
 /// Severity of a [`Diagnostic`].
 ///
-/// `Display` yields the uppercase prefix `ERROR`, `CORRUPTION`, or
-/// `ORPHAN`.
+/// `Display` yields the uppercase prefix `ERROR`, `CORRUPTION`, `ORPHAN`,
+/// or `UNREADABLE`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Severity {
@@ -1002,6 +1203,10 @@ pub enum Severity {
     Corruption,
     /// A file exists that nothing references.
     Orphan,
+    /// A file, directory, or metadata entry could not be read, or the
+    /// verifier could not allocate what checking a file needs, so the
+    /// checks that need it did not run.
+    Unreadable,
 }
 
 impl Display for Severity {
@@ -1010,6 +1215,7 @@ impl Display for Severity {
             Self::Error => "ERROR",
             Self::Corruption => "CORRUPTION",
             Self::Orphan => "ORPHAN",
+            Self::Unreadable => "UNREADABLE",
         })
     }
 }
@@ -1105,6 +1311,70 @@ pub enum Diagnostic {
         /// The digest recomputed from the marker names.
         computed: MetadataDigest,
     },
+    /// Reading a data file failed (severity `UNREADABLE`).
+    ///
+    /// With a `report`, the header was valid but a later read failed
+    /// before the file's identity was computed. The report's
+    /// [`unreadable`](crate::CorruptionPattern::Unreadable) regions mark
+    /// the bytes that failed again when the file was reread for analysis;
+    /// its other regions are readable bytes that differ from the expected
+    /// content. Analysis rereads only up to the header's file length, so a
+    /// failure among extra bytes past it leaves no unreadable region. The
+    /// parent link and format come from the valid header, so the chain
+    /// checks still run.
+    ///
+    /// Without a report, the file could not be opened or its header could
+    /// not be read. The file still counts as present, so its children and
+    /// its chain-tip marker resolve, but its parent link is unknown: that
+    /// parent may be reported as an orphan, as for an invalid header.
+    UnreadableFile {
+        /// The file.
+        path: PathBuf,
+        /// The read error. For a report, the error that stopped the
+        /// identity pass.
+        source: io::Error,
+        /// The corruption analysis, when the header was valid.
+        report: Option<CorruptionReport>,
+    },
+    /// A data file's content was not checked because the verifier could
+    /// not allocate what computing its identity needs (severity
+    /// `UNREADABLE`).
+    ///
+    /// Only a v3 file ID needs memory in proportion to the file: 32 bytes
+    /// per 1 MiB block. Nothing past the header was read, so there is no
+    /// corruption analysis. The header was valid, so the size and chain
+    /// checks still ran.
+    UncheckedContent {
+        /// The file.
+        path: PathBuf,
+        /// The allocation failure.
+        source: io::Error,
+    },
+    /// A store directory, possibly the store root, could not be listed
+    /// (severity `UNREADABLE`).
+    ///
+    /// Nothing below it was checked or counted. Any file below it might
+    /// reference another file or be a chain tip, so no orphans are
+    /// reported for the store, and a missing parent or chain tip whose
+    /// path lies below it is not reported.
+    UnreadableDirectory {
+        /// The directory.
+        path: PathBuf,
+        /// The listing error.
+        source: io::Error,
+    },
+    /// Store metadata could not be read (severity `UNREADABLE`).
+    ///
+    /// For the `.metadata/roots` directory, the chain-tip markers are
+    /// unknown, so the orphan, missing-tip, and aggregate checks did not
+    /// run. For `.metadata/all`, including when it is missing, only the
+    /// aggregate check did not run.
+    UnreadableMetadata {
+        /// The metadata file or directory.
+        path: PathBuf,
+        /// The read error.
+        source: io::Error,
+    },
 }
 
 impl Diagnostic {
@@ -1120,10 +1390,14 @@ impl Diagnostic {
             | Self::MissingChainTip { .. }
             | Self::RootsMismatch { .. } => Severity::Corruption,
             Self::OrphanedFile { .. } => Severity::Orphan,
+            Self::UnreadableFile { .. }
+            | Self::UncheckedContent { .. }
+            | Self::UnreadableDirectory { .. }
+            | Self::UnreadableMetadata { .. } => Severity::Unreadable,
         }
     }
 
-    /// Returns the file this diagnostic is about.
+    /// Returns the file or directory this diagnostic is about.
     #[must_use]
     pub fn path(&self) -> &Path {
         match self {
@@ -1134,7 +1408,11 @@ impl Diagnostic {
             | Self::MissingChainTip { path, .. }
             | Self::ChainFormatMismatch { path, .. }
             | Self::OrphanedFile { path }
-            | Self::RootsMismatch { path, .. } => path,
+            | Self::RootsMismatch { path, .. }
+            | Self::UnreadableFile { path, .. }
+            | Self::UncheckedContent { path, .. }
+            | Self::UnreadableDirectory { path, .. }
+            | Self::UnreadableMetadata { path, .. } => path,
             Self::DigestMismatch { report } => report.path(),
         }
     }
@@ -1156,7 +1434,9 @@ impl VerificationReport {
         self.diagnostics.is_empty()
     }
 
-    /// Number of data files examined (including files that failed).
+    /// Number of data files examined (including files that failed or
+    /// could not be read). Files below a directory that could not be
+    /// listed were never seen and are not counted.
     #[must_use]
     pub fn files_checked(&self) -> u64 {
         self.files_checked
@@ -1169,22 +1449,31 @@ impl VerificationReport {
     }
 
     /// Returns the corruption analyses, in diagnostic order.
+    ///
+    /// There is one for each file whose identity did not match its path
+    /// ([`Diagnostic::DigestMismatch`]) and one for each file with a valid
+    /// header whose content could not be read
+    /// ([`Diagnostic::UnreadableFile`]).
     pub fn corruption_reports(&self) -> impl Iterator<Item = &CorruptionReport> {
-        self.diagnostics.iter().filter_map(|diagnostic| {
-            if let Diagnostic::DigestMismatch { report } = diagnostic {
-                Some(report)
-            } else {
-                None
-            }
-        })
+        self.diagnostics
+            .iter()
+            .filter_map(|diagnostic| match diagnostic {
+                Diagnostic::DigestMismatch { report }
+                | Diagnostic::UnreadableFile {
+                    report: Some(report),
+                    ..
+                } => Some(report),
+                _ => None,
+            })
     }
 }
 
 /// Error verifying a store.
 ///
-/// Produced by [`Verifier::verify`] for conditions that stop
-/// verification. Detected corruption is a [`Diagnostic`], never an
-/// error. The `is_*` methods identify the
+/// Produced by [`Verifier::verify`] for the conditions that stop
+/// verification: the root is not a store, or its directories nest too
+/// deeply to walk. Detected corruption and read failures inside the store
+/// are [`Diagnostic`]s, never errors. The `is_*` methods identify the
 /// failure; [`VerifyError::path`] names the file or directory involved.
 #[derive(Debug)]
 pub struct VerifyError {
@@ -1237,7 +1526,9 @@ impl VerifyError {
         matches!(self.inner.kind, VerifyErrorKind::NotAStore { .. })
     }
 
-    /// Returns `true` for a filesystem failure.
+    /// Returns `true` when checking for the `.metadata/roots` directory
+    /// failed for a reason other than its absence, so the root could not
+    /// be shown to be a store.
     #[must_use]
     pub fn is_io(&self) -> bool {
         matches!(self.inner.kind, VerifyErrorKind::Io { .. })
@@ -1316,6 +1607,7 @@ mod tests {
         assert_eq!(Severity::Error.to_string(), "ERROR");
         assert_eq!(Severity::Corruption.to_string(), "CORRUPTION");
         assert_eq!(Severity::Orphan.to_string(), "ORPHAN");
+        assert_eq!(Severity::Unreadable.to_string(), "UNREADABLE");
     }
 
     #[test]

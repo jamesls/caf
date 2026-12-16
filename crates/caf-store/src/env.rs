@@ -477,6 +477,28 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     }
 
+    /// An injected failure models a bad sector, so only reads of bytes
+    /// that exist reach it, whether positional or from the cursor.
+    #[test]
+    fn mocked_read_failures_past_the_end_of_a_file_never_fire() {
+        let (env, ctrl) = Env::mocked();
+        ctrl.write_file("/file", b"abcdef".to_vec())
+            .expect("the fixture is writable");
+        ctrl.fail_read_at(6, io::ErrorKind::PermissionDenied);
+        let mut file = env.open(Path::new("/file")).expect("the file opens");
+
+        let mut buf = [0_u8; 64];
+        assert_eq!(file.read_full_at(&mut buf, 0).expect("read to EOF"), 6);
+        assert_eq!(file.read(&mut buf).expect("read to EOF"), 6);
+        assert_eq!(&buf[..6], b"abcdef");
+
+        ctrl.fail_read_at(5, io::ErrorKind::PermissionDenied);
+        let error = file
+            .read_full_at(&mut buf, 0)
+            .expect_err("the last byte is a bad sector");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
+
     /// The point of the dispatch: a full generate-then-verify round trip
     /// with no syscall behind it, serially and on the worker pipeline.
     #[test]

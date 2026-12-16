@@ -40,7 +40,16 @@ When corruption is detected, the verifier will:
 
     - Identify exact corrupted byte ranges
     - Analyze corruption patterns (zero-filled, sparse, random, etc.)
-    - Provide visual corruption maps";
+    - Provide visual corruption maps
+
+Read errors do not stop verification. A file that cannot be read, a
+directory that cannot be listed, or store metadata that cannot be read
+is reported on an UNREADABLE line, and every other file is still
+verified. When a read fails partway through a file with a valid header,
+the Error Analysis report shows the byte ranges that still cannot be
+read alongside any corrupted ones. Checks that depend on what could not
+be read are skipped rather than guessed; for example, no file is reported
+as an orphan when a store directory could not be listed.";
 
 /// Arguments of `caf verify`.
 #[derive(Debug, clap::Args)]
@@ -93,9 +102,9 @@ pub fn run(args: &Args) -> ExitCode {
         Ok(failed) => failed,
         Err(error) => {
             progress.clear();
-            // A store-level failure (not a store, unreadable file,
-            // pathological nesting) fails verification; the not-a-store
-            // message is the error's Display.
+            // A store-level failure (not a store, pathological nesting)
+            // fails verification; the not-a-store message is the error's
+            // Display. Read failures inside a store are diagnostics.
             eprintln!("{} {error:#}", err.red_bold("ERROR:"));
             true
         }

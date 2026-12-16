@@ -16,8 +16,8 @@ use caf_format::{
     hash_to_path, hash_to_relpath, v3_file_id_from_bytes,
 };
 use caf_store::{
-    CorruptionClass, CorruptionPattern, Diagnostic, GenerationReport, Generator, Severity,
-    SizeChooser, VerificationReport, Verifier,
+    CorruptionClass, CorruptionPattern, Diagnostic, GenerationReport, Generator, MockCtrl,
+    Severity, SizeChooser, VerificationReport, Verifier,
 };
 
 fn generate(root: &Path, files: u64, size: u64) -> GenerationReport {
@@ -373,7 +373,7 @@ fn v3_rejects_noncanonical_content_at_its_correct_id_path() {
     };
     assert_eq!(corruption.format(), Format::V3);
     assert_eq!(corruption.expected_digest(), digest);
-    assert_eq!(corruption.actual_digest(), digest);
+    assert_eq!(corruption.actual_digest(), Some(digest));
     assert_eq!(corruption.class(), CorruptionClass::Content);
     assert!(corruption.total_corrupted_bytes() > 0);
 }
@@ -398,7 +398,10 @@ fn explicit_v2_content_corruption_uses_the_legacy_digest_path() {
         panic!("one v2 digest mismatch: {:?}", report.diagnostics());
     };
     assert_eq!(corruption.format(), Format::V2);
-    assert_ne!(corruption.actual_digest(), corruption.expected_digest());
+    assert_ne!(
+        corruption.actual_digest(),
+        Some(corruption.expected_digest())
+    );
     assert_eq!(corruption.class(), CorruptionClass::Content);
 }
 
@@ -548,7 +551,7 @@ fn truncated_file_reports_a_truncated_region() {
     };
     let actual_bytes = fs::read(file).expect("truncated file is readable");
     assert_eq!(corruption.format(), Format::V3);
-    assert_eq!(corruption.actual_digest(), file_id(&actual_bytes));
+    assert_eq!(corruption.actual_digest(), Some(file_id(&actual_bytes)));
     // Content before the truncation point is intact, so the only region
     // is the truncated tail; the class is content, not path mismatch.
     assert_eq!(corruption.class(), CorruptionClass::Content);
@@ -846,7 +849,7 @@ fn extra_bytes_report_size_mismatch_and_region() {
         panic!("expected a digest mismatch: {digest_mismatch:?}");
     };
     assert_eq!(corruption.format(), Format::V3);
-    assert_eq!(corruption.actual_digest(), file_id(&existing));
+    assert_eq!(corruption.actual_digest(), Some(file_id(&existing)));
     assert_eq!(corruption.class(), CorruptionClass::Content);
     let [region] = corruption.regions() else {
         panic!("exactly one region: {:?}", corruption.regions());
@@ -954,7 +957,7 @@ fn wrong_path_classifies_as_path_mismatch() {
     assert_eq!(corruption.class(), CorruptionClass::PathMismatch);
     assert_eq!(corruption.total_corrupted_bytes(), 0);
     assert_eq!(corruption.expected_digest(), wrong_digest);
-    assert_eq!(corruption.actual_digest(), real_digest);
+    assert_eq!(corruption.actual_digest(), Some(real_digest));
     assert!(matches!(orphan, Diagnostic::OrphanedFile { path } if path == &wrong_path));
 }
 
@@ -989,20 +992,39 @@ fn missing_roots_directory_is_not_a_store() {
 }
 
 #[test]
-fn missing_aggregate_is_an_io_error() {
+fn missing_aggregate_is_unreadable_metadata() {
     // Python crashed with a FileNotFoundError traceback; the Rust
-    // verifier reports a structured error naming `.metadata/all`
-    // (documented divergence, same failed outcome).
+    // verifier reports the missing `.metadata/all` as a finding and still
+    // checks every file (documented divergence, same failed outcome).
     let store = tempfile::tempdir().expect("create temp store");
-    generate(store.path(), 1, 512);
+    generate(store.path(), 2, 512);
+    let [first, _] = &*data_files(store.path()) else {
+        panic!("exactly two data files are generated");
+    };
+    overwrite(first, 100, b"junk");
     let all_path = store.path().join(".metadata").join("all");
     fs::remove_file(&all_path).expect("delete the aggregate");
 
-    let err = Verifier::new(store.path())
-        .verify()
-        .expect_err("the aggregate is required");
-    assert!(err.is_io());
-    assert_eq!(err.path(), Some(all_path.as_path()));
+    let report = verify(store.path());
+    assert!(!report.success());
+    assert_eq!(report.files_checked(), 2);
+    let [corruption, unreadable] = report.diagnostics() else {
+        panic!("exactly two diagnostics: {:?}", report.diagnostics());
+    };
+    assert!(
+        matches!(corruption, Diagnostic::DigestMismatch { report } if report.path() == first),
+        "{corruption:?}"
+    );
+    assert!(
+        matches!(
+            unreadable,
+            Diagnostic::UnreadableMetadata { path, source }
+                if path == &all_path && source.kind() == io::ErrorKind::NotFound
+        ),
+        "{unreadable:?}"
+    );
+    assert_eq!(unreadable.severity(), Severity::Unreadable);
+    assert_eq!(unreadable.path(), all_path);
 }
 
 #[test]
@@ -1061,42 +1083,95 @@ fn nested_metadata_directory_is_not_skipped() {
 
 #[cfg(unix)]
 #[test]
-fn unreadable_data_file_is_an_io_error() {
+fn unreadable_data_file_is_reported_and_the_rest_verified() {
     use std::os::unix::fs::PermissionsExt as _;
 
+    // A file that cannot be opened is a finding, not the end of the run.
+    // Its header, and so its parent link, is unknown: the file's parent
+    // is a false orphan, exactly as for an invalid header, while its
+    // child still finds it.
     let store = tempfile::tempdir().expect("create temp store");
-    generate(store.path(), 1, 512);
-    let [file] = &*data_files(store.path()) else {
-        panic!("exactly one data file is generated");
-    };
-    fs::set_permissions(file, fs::Permissions::from_mode(0o000)).expect("drop permissions");
-    if fs::read(file).is_ok() {
+    let generation = generate(store.path(), 3, 512);
+    let middle = parent_of(store.path(), generation.chain_tip());
+    let first = parent_of(store.path(), middle);
+    let middle_path = hash_to_path(store.path(), middle);
+    fs::set_permissions(&middle_path, fs::Permissions::from_mode(0o000)).expect("drop permissions");
+    if fs::read(&middle_path).is_ok() {
         eprintln!("skipping: running with CAP_DAC_OVERRIDE (root)");
         return;
     }
 
-    let err = Verifier::new(store.path())
-        .verify()
-        .expect_err("the file is unreadable");
-    assert!(err.is_io());
-    assert_eq!(err.path(), Some(file.as_path()));
-    fs::set_permissions(file, fs::Permissions::from_mode(0o644)).expect("restore permissions");
+    for jobs in [1, 4] {
+        let snapshots = Arc::new(Mutex::new(Vec::new()));
+        let reported = Arc::clone(&snapshots);
+        let report = Verifier::new(store.path())
+            .jobs(positive(jobs))
+            .progress(move |snapshot| {
+                reported.lock().expect("progress log").push(snapshot);
+            })
+            .verify()
+            .expect("verification runs");
+        assert!(!report.success(), "jobs {jobs}");
+        assert_eq!(report.files_checked(), 3, "jobs {jobs}");
+        let [unreadable, orphan] = report.diagnostics() else {
+            panic!("jobs {jobs}: two diagnostics: {:?}", report.diagnostics());
+        };
+        assert!(
+            matches!(
+                unreadable,
+                Diagnostic::UnreadableFile { path, source, report: None }
+                    if path == &middle_path && source.kind() == io::ErrorKind::PermissionDenied
+            ),
+            "jobs {jobs}: {unreadable:?}"
+        );
+        assert_eq!(unreadable.severity(), Severity::Unreadable);
+        assert!(
+            matches!(
+                orphan,
+                Diagnostic::OrphanedFile { path } if path == &hash_to_path(store.path(), first)
+            ),
+            "jobs {jobs}: {orphan:?}"
+        );
+        assert_eq!(report.corruption_reports().count(), 0, "jobs {jobs}");
+
+        // The unopened file's bytes still complete the progress total.
+        let snapshots = snapshots.lock().expect("progress log");
+        let last = snapshots.last().expect("a final snapshot");
+        assert_eq!(last.total_bytes(), Some(3 * 512), "jobs {jobs}");
+        assert_eq!(last.bytes_completed(), 3 * 512, "jobs {jobs}");
+        assert_eq!(last.files_completed(), 3, "jobs {jobs}");
+    }
+    fs::set_permissions(&middle_path, fs::Permissions::from_mode(0o644))
+        .expect("restore permissions");
 }
 
 #[cfg(unix)]
 #[test]
-fn unreadable_directory_is_an_io_error() {
+fn unreadable_directory_is_reported_and_suppresses_dependent_checks() {
     use std::os::unix::fs::PermissionsExt as _;
 
     // Python's os.walk silently skipped unreadable directories, which
     // could verify nothing and still succeed; the Rust verifier reports
-    // a structured error instead (documented divergence).
+    // the directory instead (documented divergence). Every other file is
+    // still checked, but the hidden file's child, its parent, and the
+    // chain tip cannot be judged, so no missing-parent or orphan finding
+    // is reported for them.
     let store = tempfile::tempdir().expect("create temp store");
-    generate(store.path(), 1, 512);
-    let [file] = &*data_files(store.path()) else {
-        panic!("exactly one data file is generated");
-    };
-    let shard = file.parent().expect("data files live in shard directories");
+    let generation = generate(store.path(), 8, 512);
+    let middle = hash_to_path(
+        store.path(),
+        parent_of(
+            store.path(),
+            parent_of(store.path(), generation.chain_tip()),
+        ),
+    );
+    let shard = middle
+        .parent()
+        .expect("data files live in shard directories");
+    let hidden = data_files(store.path())
+        .iter()
+        .filter(|path| path.starts_with(shard))
+        .count() as u64;
     fs::set_permissions(shard, fs::Permissions::from_mode(0o000)).expect("drop permissions");
     if fs::read_dir(shard).is_ok() {
         fs::set_permissions(shard, fs::Permissions::from_mode(0o755)).expect("restore");
@@ -1105,23 +1180,35 @@ fn unreadable_directory_is_an_io_error() {
     }
 
     // A multi-job walk lists subtrees concurrently but reports the same
-    // error as the serial walk.
+    // directory as the serial walk.
     for jobs in [1, 4] {
-        let err = Verifier::new(store.path())
+        let report = Verifier::new(store.path())
             .jobs(positive(jobs))
             .verify()
-            .expect_err("the directory is unreadable");
-        assert!(err.is_io(), "jobs {jobs}");
-        assert_eq!(err.path(), Some(shard), "jobs {jobs}");
+            .expect("verification runs");
+        assert!(!report.success(), "jobs {jobs}");
+        assert_eq!(report.files_checked(), 8 - hidden, "jobs {jobs}");
+        let [unlisted] = report.diagnostics() else {
+            panic!("jobs {jobs}: one diagnostic: {:?}", report.diagnostics());
+        };
+        assert!(
+            matches!(
+                unlisted,
+                Diagnostic::UnreadableDirectory { path, source }
+                    if path == shard && source.kind() == io::ErrorKind::PermissionDenied
+            ),
+            "jobs {jobs}: {unlisted:?}"
+        );
+        assert_eq!(unlisted.severity(), Severity::Unreadable);
     }
     fs::set_permissions(shard, fs::Permissions::from_mode(0o755)).expect("restore permissions");
 }
 
 #[test]
-fn transient_directory_listing_failure_fails_every_walk() {
-    // A listing that fails once is an I/O error even though listing the
-    // directory again would succeed. With two failing subtrees, a
-    // parallel walk reports the one the serial walk reaches first.
+fn transient_directory_listing_failure_is_reported_by_every_walk() {
+    // A listing that fails once is a finding even though listing the
+    // directory again would succeed. Serial and parallel walks report the
+    // same unlisted subtrees, in path order, and check every other file.
     let (generator, ctrl) = Generator::builder_mocked("/store");
     generator
         .max_files(8)
@@ -1137,31 +1224,384 @@ fn transient_directory_listing_failure_fails_every_walk() {
     let [first, .., last] = &*subtrees else {
         panic!("the store has at least two subtrees: {subtrees:?}");
     };
-
-    let listing_error = |failing: &[&PathBuf], jobs| {
-        ctrl.clear_failures();
-        for path in failing {
-            ctrl.fail_once(path, io::ErrorKind::Other);
-        }
-        let err = ctrl
-            .verifier("/store")
-            .jobs(positive(jobs))
-            .verify()
-            .expect_err("the listing fails");
-        assert!(err.is_io(), "jobs {jobs}");
-        err.path().map(Path::to_path_buf)
+    let files_below = |dirs: &[&PathBuf]| {
+        mock_data_files(&ctrl)
+            .iter()
+            .filter(|path| dirs.iter().any(|dir| path.starts_with(dir)))
+            .count() as u64
     };
+
+    for failing in [vec![first], vec![last, first]] {
+        let mut expected: Vec<&PathBuf> = failing.clone();
+        expected.sort_unstable();
+        for jobs in [1, 4] {
+            ctrl.clear_failures();
+            for path in &failing {
+                ctrl.fail_once(path, io::ErrorKind::Other);
+            }
+            let report = ctrl
+                .verifier("/store")
+                .jobs(positive(jobs))
+                .verify()
+                .expect("verification runs");
+            assert_eq!(
+                report.files_checked(),
+                8 - files_below(&failing),
+                "jobs {jobs}"
+            );
+            let unlisted: Vec<&Path> = report
+                .diagnostics()
+                .iter()
+                .map(|diagnostic| {
+                    let Diagnostic::UnreadableDirectory { path, source } = diagnostic else {
+                        panic!("jobs {jobs}: only unlisted directories: {diagnostic:?}");
+                    };
+                    assert_eq!(source.kind(), io::ErrorKind::Other);
+                    path.as_path()
+                })
+                .collect();
+            assert_eq!(unlisted, expected, "jobs {jobs}");
+        }
+    }
+}
+
+/// Data files in a mocked store, sorted byte-wise like the verifier's
+/// walk.
+fn mock_data_files(ctrl: &MockCtrl) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = ctrl
+        .paths()
+        .into_iter()
+        .filter(|path| !path.starts_with("/store/.metadata") && ctrl.read_file(path).is_ok())
+        .collect();
+    files.sort_unstable_by(|a, b| {
+        a.as_os_str()
+            .as_encoded_bytes()
+            .cmp(b.as_os_str().as_encoded_bytes())
+    });
+    files
+}
+
+/// Generates a one-chain mocked store at `/store` and returns its
+/// controller and the chain's data files, from the chain root to the tip.
+fn mock_chain(format: Format, files: u64, size: u64) -> (MockCtrl, Vec<PathBuf>) {
+    let (generator, ctrl) = Generator::builder_mocked("/store");
+    let generation = generator
+        .format(format)
+        .max_files(files)
+        .file_sizes(SizeChooser::fixed(size))
+        .build()
+        .generate()
+        .expect("generation succeeds");
+    let mut chain = Vec::new();
+    let mut digest = generation.chain_tip();
+    while !digest.is_zero() {
+        let path = hash_to_path(Path::new("/store"), digest);
+        let bytes = ctrl.read_file(&path).expect("chain files exist");
+        digest = Header::parse(&bytes)
+            .expect("chain headers are valid")
+            .parent();
+        chain.push(path);
+    }
+    chain.reverse();
+    (ctrl, chain)
+}
+
+/// Verifies the mocked store at `/store` with `jobs` workers.
+fn verify_mocked(ctrl: &MockCtrl, jobs: usize) -> VerificationReport {
+    ctrl.verifier("/store")
+        .jobs(positive(jobs))
+        .verify()
+        .expect("verification runs")
+}
+
+/// The analysis chunk that holds `offset` at the default chunk size.
+fn default_chunk_at(offset: u64) -> (u64, u64) {
+    let chunk = caf_store::DEFAULT_ANALYSIS_CHUNK_SIZE.get() as u64;
+    (offset / chunk * chunk, chunk)
+}
+
+#[test]
+fn mid_file_read_failure_is_unreadable_with_a_corruption_report() {
+    // A read error partway through a file with a valid header leaves its
+    // identity unknown. Analysis still compares every readable chunk:
+    // the failing chunk becomes an unreadable region, a corrupted chunk
+    // elsewhere is still found, and the chain checks still run because
+    // the header was read. Small files use whole-file reads; with eight
+    // jobs, the 5 MiB file also gets within-file parallel reads.
+    for format in [Format::V2, Format::V3] {
+        for size in [64 * 1024, 5 * BLOCK_SIZE as u64 + 123] {
+            let (ctrl, chain) = mock_chain(format, 3, 512);
+            let generation = ctrl
+                .generator("/store")
+                .format(format)
+                .max_files(1)
+                .file_sizes(SizeChooser::fixed(size))
+                .build()
+                .generate()
+                .expect("generation succeeds");
+            let target = hash_to_path(Path::new("/store"), generation.chain_tip());
+            let mut bytes = ctrl.read_file(&target).expect("the file exists");
+            // Zero one chunk well away from the failing one.
+            let zeroed = 3 * 4096;
+            bytes[zeroed..zeroed + 4096].fill(0);
+            ctrl.write_file(&target, bytes).expect("rewrite the file");
+            // Only the large file reaches this offset.
+            let failing = size - 1000;
+            ctrl.fail_read_at(failing, io::ErrorKind::Other);
+
+            let mut reports = Vec::new();
+            for jobs in [1, 8] {
+                let report = verify_mocked(&ctrl, jobs);
+                assert_eq!(report.files_checked(), 4);
+                let [diagnostic] = report.diagnostics() else {
+                    panic!(
+                        "{format:?} {size} jobs {jobs}: one diagnostic: {:?}",
+                        report.diagnostics()
+                    );
+                };
+                let Diagnostic::UnreadableFile {
+                    path,
+                    source,
+                    report: Some(corruption),
+                } = diagnostic
+                else {
+                    panic!("{format:?} {size} jobs {jobs}: {diagnostic:?}");
+                };
+                assert_eq!(path, &target);
+                assert_eq!(source.kind(), io::ErrorKind::Other);
+                assert_eq!(corruption.class(), CorruptionClass::Unreadable);
+                assert_eq!(corruption.actual_digest(), None);
+                assert_eq!(corruption.format(), format);
+                let regions: Vec<(u64, u64, &str)> = corruption
+                    .regions()
+                    .iter()
+                    .map(|region| (region.offset(), region.size(), region.pattern().name()))
+                    .collect();
+                let (chunk_offset, chunk_len) = default_chunk_at(failing);
+                assert_eq!(
+                    regions,
+                    vec![
+                        (zeroed as u64, 4096, "zero-filled"),
+                        (
+                            chunk_offset,
+                            chunk_len.min(size - chunk_offset),
+                            "unreadable"
+                        ),
+                    ],
+                    "{format:?} {size} jobs {jobs}"
+                );
+                assert_eq!(corruption.total_corrupted_bytes(), 4096);
+                assert_eq!(
+                    corruption.unreadable_bytes(),
+                    chunk_len.min(size - chunk_offset)
+                );
+                assert_eq!(report.corruption_reports().count(), 1);
+                reports.push(corruption.clone());
+            }
+            assert_eq!(reports[0], reports[1], "{format:?} {size}");
+            assert!(chain.iter().all(|path| path != &target));
+        }
+    }
+}
+
+#[test]
+fn read_error_that_does_not_recur_leaves_a_report_without_regions() {
+    // One failed positional read stops the identity pass, but rereading
+    // for analysis succeeds and finds nothing wrong: the file is still
+    // reported, because its identity was never confirmed.
+    let (ctrl, chain) = mock_chain(Format::V2, 1, 5 * BLOCK_SIZE as u64);
+    ctrl.fail_next_read_at(io::ErrorKind::Other);
+
+    let report = verify_mocked(&ctrl, 4);
+    let [
+        Diagnostic::UnreadableFile {
+            path,
+            report: Some(corruption),
+            ..
+        },
+    ] = report.diagnostics()
+    else {
+        panic!("one unreadable file: {:?}", report.diagnostics());
+    };
+    assert_eq!(path, &chain[0]);
+    assert_eq!(corruption.class(), CorruptionClass::Unreadable);
+    assert_eq!(corruption.regions(), []);
+    assert_eq!(corruption.unreadable_bytes(), 0);
+
+    // Without the failure, the same store is clean.
+    assert!(verify_mocked(&ctrl, 4).success());
+}
+
+#[test]
+fn unopenable_mid_chain_file_cascades_to_a_false_orphan() {
+    // The mocked equivalent of a file that cannot be opened, independent
+    // of permissions: only its parent link is lost.
+    for format in [Format::V2, Format::V3] {
+        let (ctrl, chain) = mock_chain(format, 3, 512);
+        ctrl.fail(&chain[1], io::ErrorKind::PermissionDenied);
+        for jobs in [1, 4] {
+            let report = verify_mocked(&ctrl, jobs);
+            assert_eq!(report.files_checked(), 3);
+            let keys: Vec<String> = report.diagnostics().iter().map(diagnostic_key).collect();
+            assert_eq!(
+                keys,
+                vec![
+                    format!("unreadable {} PermissionDenied None", chain[1].display()),
+                    format!("orphan {}", chain[0].display()),
+                ],
+                "{format:?} jobs {jobs}"
+            );
+        }
+    }
+}
+
+#[test]
+fn unlisted_directory_hides_a_parent_without_false_findings() {
+    // The shard holding the middle file cannot be listed. Its child's
+    // parent link points into that directory, so no missing parent is
+    // reported, and no orphans are reported anywhere because the hidden
+    // file might reference any of them.
+    let (ctrl, chain) = mock_chain(Format::V3, 3, 512);
+    let shard = chain[1].parent().expect("data files live in shards");
+    ctrl.fail(shard, io::ErrorKind::Other);
     for jobs in [1, 4] {
+        let report = verify_mocked(&ctrl, jobs);
+        assert_eq!(report.files_checked(), 2);
+        let keys: Vec<String> = report.diagnostics().iter().map(diagnostic_key).collect();
         assert_eq!(
-            listing_error(&[first], jobs),
-            Some(first.clone()),
+            keys,
+            vec![format!("unlisted {} Other", shard.display())],
             "jobs {jobs}"
         );
     }
-    assert_eq!(
-        listing_error(&[first, last], 4),
-        listing_error(&[first, last], 1)
+
+    // A parent that is missing outside the unlisted directory is still
+    // reported.
+    let missing_parent = Digest::from_bytes([0x11; Digest::SIZE]);
+    let bytes = chain_file_bytes(
+        missing_parent,
+        ContentSeed::from_bytes(*b"missing-parent!!"),
+        512,
     );
+    let child = hash_to_path(Path::new("/store"), Digest::compute(&bytes));
+    ctrl.write_file(&child, bytes).expect("place the child");
+    for jobs in [1, 4] {
+        let report = verify_mocked(&ctrl, jobs);
+        assert_eq!(report.files_checked(), 3);
+        let keys: Vec<String> = report.diagnostics().iter().map(diagnostic_key).collect();
+        assert_eq!(
+            keys,
+            vec![
+                format!("unlisted {} Other", shard.display()),
+                format!(
+                    "parent {} {missing_parent} {}",
+                    child.display(),
+                    hash_to_path(Path::new("/store"), missing_parent).display()
+                ),
+            ],
+            "jobs {jobs}"
+        );
+    }
+}
+
+#[test]
+fn unlisted_directory_at_a_parents_own_path_does_not_hide_it() {
+    // A directory that cannot be listed sits at the exact path of a
+    // missing parent. A directory there means the parent file is not, so
+    // the missing parent is still reported. Anything could be below the
+    // directory, so orphans are still suppressed.
+    let (ctrl, _chain) = mock_chain(Format::V2, 2, 512);
+    let missing_parent = Digest::from_bytes([0x11; Digest::SIZE]);
+    let bytes = chain_file_bytes(
+        missing_parent,
+        ContentSeed::from_bytes(*b"missing-parent!!"),
+        512,
+    );
+    let child = hash_to_path(Path::new("/store"), Digest::compute(&bytes));
+    ctrl.write_file(&child, bytes).expect("place the child");
+    let parent_path = hash_to_path(Path::new("/store"), missing_parent);
+    ctrl.create_dir_all(&parent_path)
+        .expect("a directory takes the parent's path");
+    ctrl.fail(&parent_path, io::ErrorKind::Other);
+    for jobs in [1, 4] {
+        let report = verify_mocked(&ctrl, jobs);
+        assert_eq!(report.files_checked(), 3);
+        let keys: Vec<String> = report.diagnostics().iter().map(diagnostic_key).collect();
+        assert_eq!(
+            keys,
+            vec![
+                format!("unlisted {} Other", parent_path.display()),
+                format!(
+                    "parent {} {missing_parent} {}",
+                    child.display(),
+                    parent_path.display()
+                ),
+            ],
+            "jobs {jobs}"
+        );
+    }
+}
+
+#[test]
+fn unlisted_store_root_checks_nothing_and_reports_only_the_root() {
+    let (ctrl, _chain) = mock_chain(Format::V2, 3, 512);
+    ctrl.fail("/store", io::ErrorKind::Other);
+    for jobs in [1, 4] {
+        let report = verify_mocked(&ctrl, jobs);
+        assert!(!report.success());
+        assert_eq!(report.files_checked(), 0);
+        let keys: Vec<String> = report.diagnostics().iter().map(diagnostic_key).collect();
+        assert_eq!(
+            keys,
+            vec!["unlisted /store Other".to_owned()],
+            "jobs {jobs}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_roots_directory_skips_only_the_marker_checks() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // Without the marker names, the chain tip would look like an orphan
+    // and the aggregate like a mismatch, so neither check runs. Every
+    // file is still verified.
+    let store = tempfile::tempdir().expect("create temp store");
+    generate(store.path(), 3, 512);
+    let files = data_files(store.path());
+    overwrite(&files[1], 100, b"junk");
+    let roots = store.path().join(".metadata").join("roots");
+    fs::set_permissions(&roots, fs::Permissions::from_mode(0o000)).expect("drop permissions");
+    if fs::read_dir(&roots).is_ok() {
+        fs::set_permissions(&roots, fs::Permissions::from_mode(0o755)).expect("restore");
+        eprintln!("skipping: running with CAP_DAC_OVERRIDE (root)");
+        return;
+    }
+
+    for jobs in [1, 4] {
+        let report = Verifier::new(store.path())
+            .jobs(positive(jobs))
+            .verify()
+            .expect("verification runs");
+        assert_eq!(report.files_checked(), 3);
+        let [unreadable, corruption] = report.diagnostics() else {
+            panic!("jobs {jobs}: two diagnostics: {:?}", report.diagnostics());
+        };
+        assert!(
+            matches!(
+                unreadable,
+                Diagnostic::UnreadableMetadata { path, source }
+                    if path == &roots && source.kind() == io::ErrorKind::PermissionDenied
+            ),
+            "jobs {jobs}: {unreadable:?}"
+        );
+        assert!(
+            matches!(corruption, Diagnostic::DigestMismatch { report } if report.path() == files[1]),
+            "jobs {jobs}: {corruption:?}"
+        );
+    }
+    fs::set_permissions(&roots, fs::Permissions::from_mode(0o755)).expect("restore permissions");
 }
 
 #[cfg(unix)]
@@ -1331,6 +1771,10 @@ fn default_analysis_chunk_size_matches_python() {
 /// serial-vs-parallel equality checks (`HeaderError`'s `Debug` output
 /// includes a captured backtrace, which differs between otherwise
 /// identical diagnostics when backtraces are enabled).
+///
+/// Read errors compare by kind: a mocked error's message names the
+/// offset its read started at, and sequential and positional reads
+/// cover a failing offset from different starts.
 fn diagnostic_key(diagnostic: &Diagnostic) -> String {
     match diagnostic {
         Diagnostic::InvalidPathLayout { path } => format!("layout {}", path.display()),
@@ -1343,13 +1787,29 @@ fn diagnostic_key(diagnostic: &Diagnostic) -> String {
             actual,
         } => format!("size {} {expected} {actual}", path.display()),
         Diagnostic::DigestMismatch { report } => format!(
-            "digest {} {} {} {} {:?}",
+            "digest {} {} {:?} {} {:?}",
             report.path().display(),
             report.expected_digest(),
             report.actual_digest(),
             report.actual_size(),
             report.regions(),
         ),
+        Diagnostic::UnreadableFile {
+            path,
+            source,
+            report,
+        } => format!(
+            "unreadable {} {:?} {:?}",
+            path.display(),
+            source.kind(),
+            report,
+        ),
+        Diagnostic::UnreadableDirectory { path, source } => {
+            format!("unlisted {} {:?}", path.display(), source.kind())
+        }
+        Diagnostic::UnreadableMetadata { path, source } => {
+            format!("unreadable-metadata {} {:?}", path.display(), source.kind())
+        }
         Diagnostic::MissingParent {
             path,
             parent,
@@ -1605,28 +2065,41 @@ fn parallel_verification_is_deterministic_under_uneven_load() {
 
 #[cfg(unix)]
 #[test]
-fn parallel_worker_errors_are_structured() {
+fn parallel_runs_report_unreadable_and_corrupted_files_like_serial() {
     use std::os::unix::fs::PermissionsExt as _;
 
-    // An unreadable file stops a parallel run with the same structured
-    // error the serial run reports: the first error in sorted file
-    // order, regardless of worker completion order.
+    // An unreadable file no longer stops a run, so the corruption in
+    // other files is still reported, and parallel runs report the same
+    // findings as the serial run regardless of worker completion order.
     let store = tempfile::tempdir().expect("create temp store");
     generate(store.path(), 8, 512);
     let files = data_files(store.path());
+    overwrite(&files[1], 100, b"junk");
+    overwrite(&files[6], 100, b"junk");
     fs::set_permissions(&files[4], fs::Permissions::from_mode(0o000)).expect("drop permissions");
     if fs::read(&files[4]).is_ok() {
         eprintln!("skipping: running with CAP_DAC_OVERRIDE (root)");
         return;
     }
 
-    for jobs in [1, 4] {
-        let err = Verifier::new(store.path())
-            .jobs(positive(jobs))
-            .verify()
-            .expect_err("the file is unreadable");
-        assert!(err.is_io(), "jobs {jobs}");
-        assert_eq!(err.path(), Some(files[4].as_path()), "jobs {jobs}");
+    let serial = verify(store.path());
+    assert_eq!(serial.files_checked(), 8);
+    let reported: Vec<&Path> = serial
+        .diagnostics()
+        .iter()
+        .filter(|diagnostic| diagnostic.severity() != Severity::Orphan)
+        .map(Diagnostic::path)
+        .collect();
+    assert_eq!(
+        reported,
+        vec![files[1].as_path(), files[4].as_path(), files[6].as_path()]
+    );
+    assert!(matches!(
+        serial.diagnostics()[1],
+        Diagnostic::UnreadableFile { report: None, .. }
+    ));
+    for jobs in [1, 2, 4, 8] {
+        assert_matches_serial(store.path(), &serial, jobs);
     }
     fs::set_permissions(&files[4], fs::Permissions::from_mode(0o644)).expect("restore permissions");
 }

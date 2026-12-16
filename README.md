@@ -48,6 +48,12 @@ contain chains of both versions, but every file in one chain must use the same
 version. Both versions use the same 40-character IDs, sharded data paths,
 chain-tip markers, and `.metadata/all` aggregate.
 
+Read errors do not stop `caf verify`. A file it cannot read, a directory it
+cannot list, or store metadata it cannot read is reported on an `UNREADABLE:`
+line, and the rest of the store is still verified. When a read fails partway
+through a file, the Error Analysis report shows which byte ranges could not be
+read alongside any corrupted ones.
+
 Both commands use parallel workers by default: half the available logical CPUs,
 with at least two workers on multicore systems and a cap of eight. Override the
 worker budget with `--jobs`. CAF v3 generates or reads physical file blocks

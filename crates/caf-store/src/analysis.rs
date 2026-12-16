@@ -1,11 +1,18 @@
 //! Corruption analysis: regeneration, pattern classification, merging.
 //!
-//! When a file's identity does not match its path, or v3 content is not
-//! canonical, the verifier regenerates the expected content from the
-//! header's seed and compares it in `analysis_chunk_size` chunks aligned to
-//! absolute file offsets. Differing chunks become [`CorruptionRegion`]s,
-//! contiguous regions with an identical pattern merge, and size deltas
-//! append `truncated` / `extra-bytes` regions.
+//! When a file's identity does not match its path, v3 content is not
+//! canonical, or a read fails before the identity is known, the verifier
+//! regenerates the expected content from the header's seed and compares
+//! it in `analysis_chunk_size` chunks aligned to absolute file offsets.
+//! Differing chunks become [`CorruptionRegion`]s, contiguous regions with
+//! an identical pattern merge, and size deltas append `truncated` /
+//! `extra-bytes` regions.
+//!
+//! Analysis never stops at a read error. A chunk whose read fails becomes
+//! an `unreadable` region and the comparison continues with the next
+//! chunk, so one bad sector costs one region rather than the rest of the
+//! file. Each unreadable chunk costs one failed read; a larger analysis
+//! chunk size bounds the time spent on files with large unreadable areas.
 //! The v2 clean path never runs any of this; v3 verification performs its
 //! canonical-content comparison while computing Merkle leaves and retains
 //! only whether a mismatch occurred.
@@ -59,9 +66,8 @@ impl AnalysisMemory {
     }
 
     /// Reserves actual-plus-expected bytes before either task buffer is
-    /// allocated. A panic aborts blocked sibling tasks; an I/O error only
-    /// stops new claims, so already-claimed lower-offset tasks still run
-    /// and can supply the deterministic first error.
+    /// allocated. A panic aborts blocked sibling tasks; read errors never
+    /// stop a task, because they become unreadable regions.
     fn acquire<'memory>(
         &'memory self,
         bytes: usize,
@@ -104,7 +110,8 @@ impl Drop for AnalysisMemoryPermit<'_> {
 ///
 /// Classes and their triggers are evaluated in
 /// this order per analysis chunk: [`ZeroFilled`], [`RepeatedByte`],
-/// [`Sparse`], [`Aligned`], then [`Random`]. [`Truncated`] and
+/// [`Sparse`], [`Aligned`], then [`Random`]. A chunk whose read fails is
+/// [`Unreadable`] instead; its bytes are never compared. [`Truncated`] and
 /// [`ExtraBytes`] come from the difference between the actual file size
 /// and the header's file length, not from chunk comparison. Positions
 /// used for the sparse rate and alignment check are relative to the
@@ -122,6 +129,7 @@ impl Drop for AnalysisMemoryPermit<'_> {
 /// [`Sparse`]: CorruptionPattern::Sparse
 /// [`Aligned`]: CorruptionPattern::Aligned
 /// [`Random`]: CorruptionPattern::Random
+/// [`Unreadable`]: CorruptionPattern::Unreadable
 /// [`Truncated`]: CorruptionPattern::Truncated
 /// [`ExtraBytes`]: CorruptionPattern::ExtraBytes
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -166,6 +174,22 @@ pub enum CorruptionPattern {
         /// Unexpected bytes past the expected end of the file.
         extra_count: u64,
     },
+    /// Reading the region failed, so its bytes were not compared.
+    ///
+    /// The region covers every analysis chunk whose read failed with the
+    /// same error. A checksumming filesystem or a failing disk reports
+    /// detected corruption this way instead of returning wrong bytes. A
+    /// file that shrank while it was verified ends before its measured
+    /// size, and its missing bytes are unreadable with
+    /// [`io::ErrorKind::UnexpectedEof`].
+    #[non_exhaustive]
+    Unreadable {
+        /// The kind of the read error.
+        kind: io::ErrorKind,
+        /// The operating-system error code, when the operating system
+        /// reported the error.
+        os_error: Option<i32>,
+    },
 }
 
 impl CorruptionPattern {
@@ -180,7 +204,14 @@ impl CorruptionPattern {
             Self::Random { .. } => "random",
             Self::Truncated { .. } => "truncated",
             Self::ExtraBytes { .. } => "extra-bytes",
+            Self::Unreadable { .. } => "unreadable",
         }
+    }
+
+    /// Returns `true` for [`CorruptionPattern::Unreadable`].
+    #[must_use]
+    pub fn is_unreadable(&self) -> bool {
+        matches!(self, Self::Unreadable { .. })
     }
 }
 
@@ -205,6 +236,32 @@ impl CorruptionRegion {
             size,
             pattern,
         }
+    }
+
+    /// A region whose read failed with `error`.
+    fn unreadable(offset: u64, size: u64, error: &io::Error) -> Self {
+        Self::new(
+            offset,
+            size,
+            CorruptionPattern::Unreadable {
+                kind: error.kind(),
+                os_error: error.raw_os_error(),
+            },
+        )
+    }
+
+    /// The bytes from `offset` to `end` past a premature end of file.
+    ///
+    /// The comparison range ends within the size the file was measured
+    /// at, so a read that ends sooner means the file shrank after it was
+    /// measured. Its missing bytes cannot be read, and the size region,
+    /// which compares only the measured size, does not cover them.
+    fn premature_eof(offset: u64, end: u64) -> Self {
+        Self::unreadable(
+            offset,
+            end - offset,
+            &io::Error::from(io::ErrorKind::UnexpectedEof),
+        )
     }
 
     /// Returns the file offset where the region starts.
@@ -232,7 +289,7 @@ impl CorruptionRegion {
     }
 }
 
-/// How a digest mismatch is classified overall.
+/// How a corruption report is classified overall.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum CorruptionClass {
@@ -241,20 +298,29 @@ pub enum CorruptionClass {
     /// The content is valid but stored at a path for a different digest
     /// (zero corrupted bytes and matching sizes).
     PathMismatch,
+    /// A read failed before the file's identity could be computed, so
+    /// whether the identity matches the path is unknown.
+    ///
+    /// Regions with the [`CorruptionPattern::Unreadable`] pattern mark
+    /// the bytes that also failed when the file was read again for
+    /// analysis; the other regions describe readable bytes that differ
+    /// from the expected content. A report with no unreadable region means
+    /// the failed read succeeded when it was retried.
+    Unreadable,
 }
 
-/// Detailed report for one file whose digest does not match its path.
+/// Detailed report for one damaged file with a valid header.
 ///
-/// Produced only for files with a valid header, after the whole-file
-/// digest check fails.
-/// The derived values (`total_corrupted_bytes`, `corruption_percentage`,
-/// `class`) are computed from the stored fields.
+/// Produced after the file's identity check fails, or after a read fails
+/// before the identity is known.
+/// The derived values (`total_corrupted_bytes`, `unreadable_bytes`,
+/// `corruption_percentage`, `class`) are computed from the stored fields.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CorruptionReport {
     pub(crate) path: PathBuf,
     pub(crate) format: Format,
     pub(crate) expected: Digest,
-    pub(crate) actual: Digest,
+    pub(crate) actual: Option<Digest>,
     pub(crate) actual_size: u64,
     pub(crate) expected_size: u64,
     pub(crate) content_seed: ContentSeed,
@@ -280,9 +346,10 @@ impl CorruptionReport {
         self.expected
     }
 
-    /// Returns the digest actually computed over the file.
+    /// Returns the identity computed over the file's bytes, or `None`
+    /// when a read failed before it could be computed.
     #[must_use]
-    pub fn actual_digest(&self) -> Digest {
+    pub fn actual_digest(&self) -> Option<Digest> {
         self.actual
     }
 
@@ -310,33 +377,70 @@ impl CorruptionReport {
         &self.regions
     }
 
-    /// Returns the sum of all region sizes in bytes.
+    /// Returns the size of every corrupted region in bytes: readable
+    /// bytes that differ from the expected content, plus truncated or
+    /// extra bytes.
+    ///
+    /// Unreadable regions are not included; see
+    /// [`CorruptionReport::unreadable_bytes`].
     #[must_use]
     pub fn total_corrupted_bytes(&self) -> u64 {
-        self.regions.iter().map(CorruptionRegion::size).sum()
+        self.regions
+            .iter()
+            .filter(|region| !region.pattern.is_unreadable())
+            .map(CorruptionRegion::size)
+            .sum()
+    }
+
+    /// Returns the size of every [`CorruptionPattern::Unreadable`]
+    /// region in bytes.
+    #[must_use]
+    pub fn unreadable_bytes(&self) -> u64 {
+        self.regions
+            .iter()
+            .filter(|region| region.pattern.is_unreadable())
+            .map(CorruptionRegion::size)
+            .sum()
     }
 
     /// Returns corrupted bytes as a percentage of the analysis size
     /// (the larger of the actual and expected file sizes).
     #[must_use]
+    pub fn corruption_percentage(&self) -> f64 {
+        self.percentage_of_analysis_size(self.total_corrupted_bytes())
+    }
+
+    /// Returns unreadable bytes as a percentage of the analysis size
+    /// (the larger of the actual and expected file sizes).
+    #[must_use]
+    pub fn unreadable_percentage(&self) -> f64 {
+        self.percentage_of_analysis_size(self.unreadable_bytes())
+    }
+
     #[expect(
         clippy::cast_precision_loss,
         reason = "matches Python float division; exact above 2^53 is not required"
     )]
-    pub fn corruption_percentage(&self) -> f64 {
+    fn percentage_of_analysis_size(&self, bytes: u64) -> f64 {
         let analysis_size = self.actual_size.max(self.expected_size);
         if analysis_size == 0 {
             return 0.0;
         }
-        (self.total_corrupted_bytes() as f64 / analysis_size as f64) * 100.0
+        (bytes as f64 / analysis_size as f64) * 100.0
     }
 
-    /// Classifies the mismatch: [`CorruptionClass::PathMismatch`] when no
-    /// byte differs and the sizes agree, otherwise
-    /// [`CorruptionClass::Content`].
+    /// Classifies the report.
+    ///
+    /// The result is [`CorruptionClass::Unreadable`] when the identity
+    /// could not be computed. Otherwise it is
+    /// [`CorruptionClass::PathMismatch`] when there are no regions and
+    /// the sizes agree, and [`CorruptionClass::Content`] in every other
+    /// case.
     #[must_use]
     pub fn class(&self) -> CorruptionClass {
-        if self.total_corrupted_bytes() == 0 && self.actual_size == self.expected_size {
+        if self.actual.is_none() {
+            CorruptionClass::Unreadable
+        } else if self.regions.is_empty() && self.actual_size == self.expected_size {
             CorruptionClass::PathMismatch
         } else {
             CorruptionClass::Content
@@ -351,12 +455,20 @@ impl CorruptionReport {
 /// `header`; the comparison starts at the first content byte. Content is
 /// compared up to the smaller of `actual_size` and the header's file
 /// length; a size delta appends a `truncated` or `extra-bytes` region.
+///
+/// A chunk whose read fails becomes an `unreadable` region, and the
+/// comparison resumes at the next chunk. A failed read leaves the cursor
+/// position unspecified, so the next read seeks first; if that seek
+/// fails, nothing further can be read and the rest of the comparison
+/// range is unreadable. So is everything past an end of file that comes
+/// before `actual_size`, which means the file shrank after it was
+/// measured.
 pub(crate) fn analyze(
     mut source: impl Read + Seek,
     header: &Header,
     actual_size: u64,
     chunk_size: NonZeroUsize,
-) -> io::Result<Vec<CorruptionRegion>> {
+) -> Vec<CorruptionRegion> {
     let expected_size = header.file_length();
     let compare_end = actual_size.min(expected_size);
     let mut remaining = compare_end.saturating_sub(HEADER_SIZE as u64);
@@ -366,41 +478,63 @@ pub(crate) fn analyze(
         .unwrap_or(usize::MAX)
         .min(chunk_size.get());
 
-    source.seek(SeekFrom::Start(HEADER_SIZE as u64))?;
     let mut expected_stream =
         ContentReader::new_with_format(header.content_seed(), header.format());
     let mut actual_chunk = vec![0_u8; buffer_size];
     let mut expected_chunk = vec![0_u8; buffer_size];
     let mut regions: Vec<CorruptionRegion> = Vec::new();
     let mut offset = HEADER_SIZE as u64;
+    let mut seek_needed = true;
 
     while remaining > 0 {
+        if seek_needed {
+            if let Err(error) = source.seek(SeekFrom::Start(offset)) {
+                push_region(
+                    &mut regions,
+                    CorruptionRegion::unreadable(offset, remaining, &error),
+                );
+                break;
+            }
+            seek_needed = false;
+        }
         let want = analysis_chunk_len(offset, remaining, chunk_size.get());
-        let got = read_full(&mut source, &mut actual_chunk[..want])?;
-        if got == 0 {
-            break;
+        // The expected stream advances by whole chunks, read or not, so it
+        // stays aligned with `offset` after a failed read.
+        expected_stream.fill(&mut expected_chunk[..want]);
+        match read_full(&mut source, &mut actual_chunk[..want]) {
+            Ok(got) => {
+                let actual = &actual_chunk[..got];
+                let expected = &expected_chunk[..got];
+                if actual != expected {
+                    let pattern = classify_chunk(actual, expected);
+                    push_region(
+                        &mut regions,
+                        CorruptionRegion::new(offset, got as u64, pattern),
+                    );
+                }
+                if got < want {
+                    push_region(
+                        &mut regions,
+                        CorruptionRegion::premature_eof(offset + got as u64, compare_end),
+                    );
+                    break;
+                }
+            }
+            Err(error) => {
+                push_region(
+                    &mut regions,
+                    CorruptionRegion::unreadable(offset, want as u64, &error),
+                );
+                seek_needed = true;
+            }
         }
-        let actual = &actual_chunk[..got];
-        let expected = &mut expected_chunk[..got];
-        expected_stream
-            .read_exact(expected)
-            .expect("the content stream is infinite and never fails");
-
-        if actual != expected {
-            let pattern = classify_chunk(actual, expected);
-            push_region(
-                &mut regions,
-                CorruptionRegion::new(offset, got as u64, pattern),
-            );
-        }
-
-        offset += got as u64;
-        remaining -= got as u64;
+        offset += want as u64;
+        remaining -= want as u64;
     }
 
     append_size_region(&mut regions, actual_size, expected_size);
 
-    Ok(regions)
+    regions
 }
 
 /// Positional, parallel corruption analysis for one file group.
@@ -411,6 +545,10 @@ pub(crate) fn analyze(
 /// order cannot affect region classification or ordering.
 /// `width` is the whole file-group width; the calling coordinator also
 /// executes tasks, keeping total live threads within it.
+///
+/// A task whose read fails rereads its range one analysis chunk at a
+/// time, so the regions match the serial [`analyze`]: each chunk that
+/// still fails becomes an `unreadable` region.
 pub(crate) fn analyze_parallel(
     source: &FileHandle,
     header: &Header,
@@ -418,13 +556,13 @@ pub(crate) fn analyze_parallel(
     chunk_size: NonZeroUsize,
     width: usize,
     memory: &AnalysisMemory,
-) -> io::Result<Vec<CorruptionRegion>> {
+) -> Vec<CorruptionRegion> {
     let expected_size = header.file_length();
     let compare_end = actual_size.min(expected_size);
     if compare_end <= HEADER_SIZE as u64 {
         let mut regions = Vec::new();
         append_size_region(&mut regions, actual_size, expected_size);
-        return Ok(regions);
+        return regions;
     }
 
     let chunks_per_task = (ANALYSIS_TASK_BYTES / chunk_size).max(1);
@@ -447,20 +585,15 @@ pub(crate) fn analyze_parallel(
     };
     let mut collection = run_parallel_analysis(&plan, memory);
     debug_assert!(
-        collection.failure.is_some()
-            || collection.panic_payload.is_some()
-            || collection.next_result == total_tasks,
-        "every successful analysis task is collected"
+        collection.panic_payload.is_some() || collection.next_result == total_tasks,
+        "every analysis task is collected"
     );
     if let Some(payload) = collection.panic_payload {
         panic::resume_unwind(payload);
     }
-    if let Some((_index, source)) = collection.failure {
-        return Err(source);
-    }
 
     append_size_region(&mut collection.regions, actual_size, expected_size);
-    Ok(collection.regions)
+    collection.regions
 }
 
 fn analysis_lane_count(width: usize, task_len: usize, total_tasks: u64) -> usize {
@@ -537,13 +670,10 @@ fn run_parallel_analysis(plan: &AnalysisPlan<'_>, memory: &AnalysisMemory) -> An
                     }
                     AnalysisClaim::Stopped => break,
                 };
-                let Some(result) = analyze_task(plan, index, memory, &gate) else {
+                let Some(regions) = analyze_task(plan, index, memory, &gate) else {
                     break;
                 };
-                if result.is_err() {
-                    gate.stop();
-                }
-                collection.absorb(AnalysisMessage::Task { index, result });
+                collection.absorb(AnalysisMessage::Task { index, regions });
                 gate.collected_through(collection.next_result);
             }
         }));
@@ -571,14 +701,11 @@ fn analyze_tasks(
     sender: &SyncSender<AnalysisMessage>,
 ) {
     while let Some(index) = gate.claim(plan.total_tasks, window) {
-        let Some(result) = analyze_task(plan, index, memory, gate) else {
+        let Some(regions) = analyze_task(plan, index, memory, gate) else {
             return;
         };
-        if result.is_err() {
-            gate.stop();
-        }
         if sender
-            .send(AnalysisMessage::Task { index, result })
+            .send(AnalysisMessage::Task { index, regions })
             .is_err()
         {
             return;
@@ -642,7 +769,7 @@ impl AnalysisGate {
     }
 
     /// Blocking worker claim. Cancellation and ordered collection both
-    /// wake waiters, so errors and panics cannot strand sibling lanes.
+    /// wake waiters, so a panic cannot strand sibling lanes.
     fn claim(&self, total: u64, window: usize) -> Option<u64> {
         let mut state = self.lock();
         loop {
@@ -673,11 +800,6 @@ impl AnalysisGate {
         }
     }
 
-    fn stop(&self) {
-        self.lock().stopped = true;
-        self.changed.notify_all();
-    }
-
     fn aborted(&self) -> bool {
         self.lock().aborted
     }
@@ -697,12 +819,14 @@ impl AnalysisGate {
     }
 }
 
+/// Analyzes one task, or returns `None` when a sibling panic aborted the
+/// group before the task's buffers could be reserved.
 fn analyze_task(
     plan: &AnalysisPlan<'_>,
     index: u64,
     memory: &AnalysisMemory,
     gate: &AnalysisGate,
-) -> Option<io::Result<Vec<CorruptionRegion>>> {
+) -> Option<Vec<CorruptionRegion>> {
     let task_start = index * plan.task_len as u64;
     let file_offset = task_start.max(HEADER_SIZE as u64);
     let task_end = task_start
@@ -710,40 +834,102 @@ fn analyze_task(
         .min(plan.compare_end);
     let len = usize::try_from(task_end - file_offset).expect("a task is bounded by task_len");
     let _memory = memory.acquire(len.saturating_mul(2), gate)?;
-    Some((|| {
-        let mut actual = vec![0_u8; len];
-        let got = plan.source.read_full_at(&mut actual, file_offset)?;
-        actual.truncate(got);
-        let mut expected = vec![0_u8; got];
-        let content_offset = file_offset - HEADER_SIZE as u64;
-        ContentReader::new_with_offset_and_format(plan.seed, content_offset, plan.format)
-            .read_exact(&mut expected)
-            .expect("the content stream is infinite and never fails");
 
-        let mut regions = Vec::new();
-        let mut relative = 0;
-        while relative < got {
-            let chunk_len = analysis_chunk_len(
-                file_offset + relative as u64,
-                (got - relative) as u64,
-                plan.chunk_size,
+    let mut actual = vec![0_u8; len];
+    let mut expected = vec![0_u8; len];
+    let content_offset = file_offset - HEADER_SIZE as u64;
+    ContentReader::new_with_offset_and_format(plan.seed, content_offset, plan.format)
+        .fill(&mut expected);
+    let mut regions = Vec::new();
+    if let Ok(got) = plan.source.read_full_at(&mut actual, file_offset) {
+        compare_chunks(
+            &actual[..got],
+            &expected[..got],
+            file_offset,
+            plan.chunk_size,
+            &mut regions,
+        );
+        if got < len {
+            // Every later task also ends early, so the regions merge into
+            // the single one the serial analysis reports.
+            push_region(
+                &mut regions,
+                CorruptionRegion::premature_eof(file_offset + got as u64, task_end),
             );
-            let actual = &actual[relative..relative + chunk_len];
-            let expected = &expected[relative..relative + chunk_len];
-            if actual != expected {
-                push_region(
-                    &mut regions,
-                    CorruptionRegion::new(
-                        file_offset + relative as u64,
-                        actual.len() as u64,
-                        classify_chunk(actual, expected),
-                    ),
-                );
-            }
-            relative += chunk_len;
         }
-        Ok(regions)
-    })())
+        return Some(regions);
+    }
+
+    // The task's read failed somewhere in its range. Reread it one
+    // analysis chunk at a time so that only the chunks that still fail
+    // are reported unreadable, exactly as the serial analysis reads them.
+    let mut relative = 0;
+    while relative < len {
+        let chunk_offset = file_offset + relative as u64;
+        let chunk_len = analysis_chunk_len(chunk_offset, (len - relative) as u64, plan.chunk_size);
+        let chunk = relative..relative + chunk_len;
+        match plan
+            .source
+            .read_full_at(&mut actual[chunk.clone()], chunk_offset)
+        {
+            Ok(got) => {
+                compare_chunks(
+                    &actual[chunk.start..chunk.start + got],
+                    &expected[chunk.start..chunk.start + got],
+                    chunk_offset,
+                    plan.chunk_size,
+                    &mut regions,
+                );
+                if got < chunk_len {
+                    push_region(
+                        &mut regions,
+                        CorruptionRegion::premature_eof(chunk_offset + got as u64, task_end),
+                    );
+                    break;
+                }
+            }
+            Err(error) => push_region(
+                &mut regions,
+                CorruptionRegion::unreadable(chunk_offset, chunk_len as u64, &error),
+            ),
+        }
+        relative = chunk.end;
+    }
+    Some(regions)
+}
+
+/// Compares `actual` with `expected`, which both start at the absolute
+/// `file_offset`, one analysis chunk at a time, and appends a region for
+/// every chunk that differs.
+fn compare_chunks(
+    actual: &[u8],
+    expected: &[u8],
+    file_offset: u64,
+    chunk_size: usize,
+    regions: &mut Vec<CorruptionRegion>,
+) {
+    debug_assert_eq!(actual.len(), expected.len());
+    let mut relative = 0;
+    while relative < actual.len() {
+        let chunk_len = analysis_chunk_len(
+            file_offset + relative as u64,
+            (actual.len() - relative) as u64,
+            chunk_size,
+        );
+        let actual = &actual[relative..relative + chunk_len];
+        let expected = &expected[relative..relative + chunk_len];
+        if actual != expected {
+            push_region(
+                regions,
+                CorruptionRegion::new(
+                    file_offset + relative as u64,
+                    actual.len() as u64,
+                    classify_chunk(actual, expected),
+                ),
+            );
+        }
+        relative += chunk_len;
+    }
 }
 
 /// Length of the next analysis chunk at an absolute file offset.
@@ -761,7 +947,7 @@ fn analysis_chunk_len(file_offset: u64, remaining: u64, chunk_size: usize) -> us
 enum AnalysisMessage {
     Task {
         index: u64,
-        result: io::Result<Vec<CorruptionRegion>>,
+        regions: Vec<CorruptionRegion>,
     },
     Panic(Box<dyn std::any::Any + Send>),
 }
@@ -771,7 +957,6 @@ struct AnalysisCollection {
     pending: std::collections::BTreeMap<u64, Vec<CorruptionRegion>>,
     next_result: u64,
     regions: Vec<CorruptionRegion>,
-    failure: Option<(u64, io::Error)>,
     panic_payload: Option<Box<dyn std::any::Any + Send>>,
 }
 
@@ -781,33 +966,21 @@ impl AnalysisCollection {
             pending: std::collections::BTreeMap::new(),
             next_result: 0,
             regions: Vec::new(),
-            failure: None,
             panic_payload: None,
         }
     }
 
     fn absorb(&mut self, message: AnalysisMessage) {
         match message {
-            AnalysisMessage::Task { index, result } => match result {
-                Ok(task_regions) => {
-                    self.pending.insert(index, task_regions);
-                    while let Some(task_regions) = self.pending.remove(&self.next_result) {
-                        for region in task_regions {
-                            push_region(&mut self.regions, region);
-                        }
-                        self.next_result += 1;
+            AnalysisMessage::Task { index, regions } => {
+                self.pending.insert(index, regions);
+                while let Some(task_regions) = self.pending.remove(&self.next_result) {
+                    for region in task_regions {
+                        push_region(&mut self.regions, region);
                     }
+                    self.next_result += 1;
                 }
-                Err(source) => {
-                    if self
-                        .failure
-                        .as_ref()
-                        .is_none_or(|(recorded, _source)| index < *recorded)
-                    {
-                        self.failure = Some((index, source));
-                    }
-                }
-            },
+            }
             AnalysisMessage::Panic(payload) => {
                 if self.panic_payload.is_none() {
                     self.panic_payload = Some(payload);
@@ -938,7 +1111,7 @@ pub(crate) fn read_full(mut source: impl Read, buf: &mut [u8]) -> io::Result<usi
 
 #[cfg(test)]
 mod tests {
-    use std::io::{Cursor, Read as _, Write as _};
+    use std::io::{self, Cursor, Read as _, Write as _};
     use std::num::NonZeroUsize;
     use std::sync::{Barrier, mpsc};
     use std::thread;
@@ -976,7 +1149,7 @@ mod tests {
     fn regions_of(bytes: &[u8], chunk_size: usize) -> Vec<CorruptionRegion> {
         let header = Header::parse(bytes).unwrap();
         let mut cursor = Cursor::new(bytes);
-        analyze(&mut cursor, &header, bytes.len() as u64, chunk(chunk_size)).unwrap()
+        analyze(&mut cursor, &header, bytes.len() as u64, chunk(chunk_size))
     }
 
     #[test]
@@ -1103,7 +1276,7 @@ mod tests {
         let truncated = &bytes[..4096 - 512];
         let header = Header::parse(truncated).unwrap();
         let mut cursor = Cursor::new(truncated);
-        let regions = analyze(&mut cursor, &header, truncated.len() as u64, chunk(256)).unwrap();
+        let regions = analyze(&mut cursor, &header, truncated.len() as u64, chunk(256));
         assert_eq!(
             regions,
             vec![CorruptionRegion::new(
@@ -1120,7 +1293,7 @@ mod tests {
         bytes.extend_from_slice(&[0xAB; 100]);
         let header = Header::parse(&bytes).unwrap();
         let mut cursor = Cursor::new(&bytes);
-        let regions = analyze(&mut cursor, &header, bytes.len() as u64, chunk(4096)).unwrap();
+        let regions = analyze(&mut cursor, &header, bytes.len() as u64, chunk(4096));
         assert_eq!(
             regions,
             vec![CorruptionRegion::new(
@@ -1249,7 +1422,7 @@ mod tests {
             path: "store/aa".into(),
             format: Format::V2,
             expected: Digest::ZERO,
-            actual: Digest::compute(b"x"),
+            actual: Some(Digest::compute(b"x")),
             actual_size: 1024,
             expected_size: 1024,
             content_seed: seed(),
@@ -1263,7 +1436,7 @@ mod tests {
             path: "store/aa".into(),
             format: Format::V2,
             expected: Digest::ZERO,
-            actual: Digest::compute(b"x"),
+            actual: Some(Digest::compute(b"x")),
             actual_size: 1024,
             expected_size: 1024,
             content_seed: seed(),
@@ -1286,7 +1459,7 @@ mod tests {
             path: "store/aa".into(),
             format: Format::V2,
             expected: Digest::ZERO,
-            actual: Digest::compute(b"x"),
+            actual: Some(Digest::compute(b"x")),
             actual_size: 512,
             expected_size: 1024,
             content_seed: seed(),
@@ -1300,6 +1473,88 @@ mod tests {
         // Percentage uses the larger of the two sizes.
         assert!((report.corruption_percentage() - 50.0).abs() < 1e-9);
     }
+
+    #[test]
+    fn unreadable_regions_are_counted_apart_from_corrupted_bytes() {
+        let eio = io::Error::from_raw_os_error(5);
+        let unreadable = CorruptionRegion::unreadable(4096, 4096, &eio);
+        assert_eq!(
+            unreadable.pattern(),
+            CorruptionPattern::Unreadable {
+                kind: eio.kind(),
+                os_error: Some(5),
+            }
+        );
+        assert_eq!(unreadable.pattern().name(), "unreadable");
+        assert!(unreadable.pattern().is_unreadable());
+        assert!(!CorruptionPattern::ZeroFilled.is_unreadable());
+
+        let unidentified = CorruptionReport {
+            path: "store/aa".into(),
+            format: Format::V3,
+            expected: Digest::ZERO,
+            actual: None,
+            actual_size: 16384,
+            expected_size: 16384,
+            content_seed: seed(),
+            regions: vec![
+                CorruptionRegion::new(60, 100, CorruptionPattern::ZeroFilled),
+                unreadable,
+            ],
+        };
+        assert_eq!(unidentified.class(), CorruptionClass::Unreadable);
+        assert_eq!(unidentified.total_corrupted_bytes(), 100);
+        assert_eq!(unidentified.unreadable_bytes(), 4096);
+        assert!((unidentified.corruption_percentage() - 100.0 / 16384.0 * 100.0).abs() < 1e-9);
+        assert!((unidentified.unreadable_percentage() - 25.0).abs() < 1e-9);
+
+        // A computed identity that mismatches is content corruption even
+        // when the analysis reread could not read every byte.
+        let identified = CorruptionReport {
+            actual: Some(Digest::compute(b"x")),
+            regions: vec![unreadable],
+            ..unidentified
+        };
+        assert_eq!(identified.class(), CorruptionClass::Content);
+        assert_eq!(identified.total_corrupted_bytes(), 0);
+        assert_eq!(identified.unreadable_bytes(), 4096);
+    }
+
+    /// A source that cannot be positioned cannot be read at all: the
+    /// whole comparison range is one unreadable region, and the size
+    /// check still runs.
+    #[test]
+    fn a_failed_seek_leaves_the_rest_of_the_file_unreadable() {
+        struct Unseekable;
+        impl io::Read for Unseekable {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                panic!("a source that cannot seek must not be read");
+            }
+        }
+        impl io::Seek for Unseekable {
+            fn seek(&mut self, _pos: io::SeekFrom) -> io::Result<u64> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+        }
+
+        let bytes = clean_file(4096);
+        let header = Header::parse(&bytes).unwrap();
+        let regions = analyze(Unseekable, &header, 4000, chunk(1024));
+        assert_eq!(
+            regions,
+            vec![
+                CorruptionRegion::new(
+                    60,
+                    4000 - 60,
+                    CorruptionPattern::Unreadable {
+                        kind: io::ErrorKind::Unsupported,
+                        os_error: None,
+                    },
+                ),
+                CorruptionRegion::new(4000, 96, CorruptionPattern::Truncated { missing_bytes: 96 }),
+            ]
+        );
+    }
 }
 
 #[cfg(all(test, feature = "test-util"))]
@@ -1312,7 +1567,10 @@ mod mocked_parallel_tests {
 
     use caf_format::{ContentReader, ContentSeed, Digest, HEADER_SIZE, Header};
 
-    use super::{ANALYSIS_TASK_BYTES, AnalysisMemory, analyze, analyze_parallel};
+    use super::{
+        ANALYSIS_TASK_BYTES, AnalysisMemory, CorruptionPattern, CorruptionRegion, analyze,
+        analyze_parallel,
+    };
     use crate::env::Env;
 
     fn fixture(content_len: usize) -> (Header, Vec<u8>) {
@@ -1342,8 +1600,7 @@ mod mocked_parallel_tests {
             &header,
             bytes.len() as u64,
             chunk_size(),
-        )
-        .expect("serial analysis succeeds");
+        );
 
         let (env, ctrl) = Env::mocked();
         ctrl.write_file("/file", bytes.clone())
@@ -1360,29 +1617,149 @@ mod mocked_parallel_tests {
             chunk_size(),
             4,
             &AnalysisMemory::new(),
-        )
-        .expect("parallel analysis retries and succeeds");
+        );
         assert_eq!(actual, expected);
     }
 
+    /// Failed chunk reads become unreadable regions in both analyses,
+    /// every other chunk is still compared, and serial and parallel
+    /// analysis agree region for region.
     #[test]
-    fn parallel_analysis_returns_the_lowest_offset_error() {
-        let (header, bytes) = fixture(2 * ANALYSIS_TASK_BYTES + 1234);
+    fn failed_chunk_reads_are_unreadable_and_the_rest_is_compared() {
+        let (header, mut bytes) = fixture(2 * ANALYSIS_TASK_BYTES + 1234);
+        // One readable, corrupted byte after the first failing chunk.
+        bytes[HEADER_SIZE + 3 * 4096 + 5] ^= 0xFF;
         let (env, ctrl) = Env::mocked();
         ctrl.write_file("/file", bytes.clone())
             .expect("the fixture is writable");
         ctrl.delay_read_at(HEADER_SIZE as u64 + 1, Duration::from_millis(30));
+        // The first content chunk (60..4096) and the first chunk of the
+        // second analysis task (8 MiB..8 MiB + 4096) fail on every read.
         ctrl.fail_read_at(HEADER_SIZE as u64 + 100, io::ErrorKind::PermissionDenied);
         ctrl.fail_read_at(
             HEADER_SIZE as u64 + ANALYSIS_TASK_BYTES as u64 + 100,
             io::ErrorKind::StorageFull,
         );
-        let file = env.open(Path::new("/file")).expect("the file opens");
-        let memory = AnalysisMemory::with_limit(2 * ANALYSIS_TASK_BYTES);
+        let mut file = env.open(Path::new("/file")).expect("the file opens");
 
-        let error = analyze_parallel(&file, &header, bytes.len() as u64, chunk_size(), 3, &memory)
-            .expect_err("both initial analysis tasks fail");
-        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        let serial = analyze(&mut file, &header, bytes.len() as u64, chunk_size());
+        let task = ANALYSIS_TASK_BYTES as u64;
+        assert_eq!(
+            serial,
+            vec![
+                CorruptionRegion::new(
+                    60,
+                    4096 - 60,
+                    CorruptionPattern::Unreadable {
+                        kind: io::ErrorKind::PermissionDenied,
+                        os_error: None,
+                    },
+                ),
+                CorruptionRegion::new(
+                    3 * 4096,
+                    4096,
+                    CorruptionPattern::Sparse { corrupted_count: 1 },
+                ),
+                CorruptionRegion::new(
+                    task,
+                    4096,
+                    CorruptionPattern::Unreadable {
+                        kind: io::ErrorKind::StorageFull,
+                        os_error: None,
+                    },
+                ),
+            ]
+        );
+        for width in [2, 3, 8] {
+            let parallel = analyze_parallel(
+                &file,
+                &header,
+                bytes.len() as u64,
+                chunk_size(),
+                width,
+                &AnalysisMemory::new(),
+            );
+            assert_eq!(parallel, serial, "width {width}");
+        }
+    }
+
+    /// A file that ends before the size it was measured at shrank during
+    /// verification. Both analyses report its missing bytes as
+    /// unreadable, since the size region compares only the measured size.
+    #[test]
+    fn a_file_that_shrank_after_measurement_reports_the_missing_bytes() {
+        let task = ANALYSIS_TASK_BYTES as u64;
+        let (header, bytes) = fixture(2 * ANALYSIS_TASK_BYTES + 1234);
+        let measured = bytes.len() as u64;
+        // The file ends partway through the first task's first read, or
+        // partway through the second task after a failed read makes that
+        // task reread its range one chunk at a time.
+        for (len, failure) in [
+            (task / 2 + 77, None),
+            (task + 3 * 4096 + 77, Some(task + 100)),
+        ] {
+            let (env, ctrl) = Env::mocked();
+            let shrunk = usize::try_from(len).expect("the test length fits");
+            ctrl.write_file("/file", bytes[..shrunk].to_vec())
+                .expect("the fixture is writable");
+            let mut expected = Vec::new();
+            if let Some(offset) = failure {
+                ctrl.fail_read_at(offset, io::ErrorKind::PermissionDenied);
+                expected.push(CorruptionRegion::new(
+                    task,
+                    4096,
+                    CorruptionPattern::Unreadable {
+                        kind: io::ErrorKind::PermissionDenied,
+                        os_error: None,
+                    },
+                ));
+            }
+            expected.push(CorruptionRegion::new(
+                len,
+                measured - len,
+                CorruptionPattern::Unreadable {
+                    kind: io::ErrorKind::UnexpectedEof,
+                    os_error: None,
+                },
+            ));
+            let mut file = env.open(Path::new("/file")).expect("the file opens");
+
+            let serial = analyze(&mut file, &header, measured, chunk_size());
+            assert_eq!(serial, expected, "length {len}");
+            for width in [2, 3, 8] {
+                let parallel = analyze_parallel(
+                    &file,
+                    &header,
+                    measured,
+                    chunk_size(),
+                    width,
+                    &AnalysisMemory::new(),
+                );
+                assert_eq!(parallel, expected, "length {len}, width {width}");
+            }
+        }
+    }
+
+    /// A read that fails once and succeeds when the chunk is reread
+    /// leaves no unreadable region behind.
+    #[test]
+    fn a_read_error_that_does_not_recur_leaves_no_region() {
+        let (header, bytes) = fixture(2 * ANALYSIS_TASK_BYTES + 1234);
+        let (env, ctrl) = Env::mocked();
+        ctrl.write_file("/file", bytes.clone())
+            .expect("the fixture is writable");
+        ctrl.fail_next_read_at(io::ErrorKind::Other);
+        let file = env.open(Path::new("/file")).expect("the file opens");
+
+        let regions = analyze_parallel(
+            &file,
+            &header,
+            bytes.len() as u64,
+            chunk_size(),
+            3,
+            &AnalysisMemory::new(),
+        );
+        assert_eq!(regions, Vec::new());
     }
 
     #[test]

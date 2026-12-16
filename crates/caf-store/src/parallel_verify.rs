@@ -305,38 +305,41 @@ impl ScanBuffers {
 /// by `header`. Content comparison covers the bytes common to the actual
 /// and declared lengths; a size mismatch is reported separately by the
 /// caller.
+///
+/// `leaves` comes from [`v3_leaves`] for the same `actual_size`, so every
+/// error returned here comes from reading the file.
+///
+/// # Panics
+///
+/// Panics if `leaves` does not hold one leaf per block of `actual_size`.
 pub(crate) fn hash_v3_file(
     file: &FileHandle,
     header: &Header,
     actual_size: u64,
+    leaves: Vec<MerkleHash>,
     width: usize,
     scratch: &mut ScanBuffers,
     progress: Option<&FileProgress<'_>>,
 ) -> io::Result<V3HashResult> {
     debug_assert_eq!(header.format(), Format::V3);
     assert!(width >= 1, "a v3 file hash needs at least one lane");
+    let total = actual_size.div_ceil(BLOCK_SIZE as u64);
+    assert_eq!(
+        leaves.len() as u64,
+        total,
+        "the leaves are allocated for the actual size"
+    );
     if actual_size < HEADER_SIZE as u64 {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
             "a v3 file is shorter than its header",
         ));
     }
-    let total = actual_size.div_ceil(BLOCK_SIZE as u64);
-    let leaf_count = usize::try_from(total)
-        .map_err(|_error| io::Error::new(io::ErrorKind::FileTooLarge, "too many v3 blocks"))?;
     if width == 1 {
-        return hash_v3_serially(
-            file,
-            header,
-            actual_size,
-            total,
-            leaf_count,
-            scratch,
-            progress,
-        );
+        return hash_v3_serially(file, header, actual_size, total, leaves, scratch, progress);
     }
 
-    let results = V3Results::new(allocate_leaves(leaf_count)?);
+    let results = V3Results::new(leaves);
     let workers = v3_worker_count(total, width);
     let batch_size = v3_batch_size(total, workers, content_batch());
     let next_index = AtomicU64::new(0);
@@ -424,11 +427,10 @@ fn hash_v3_serially(
     header: &Header,
     actual_size: u64,
     total: u64,
-    leaf_count: usize,
+    mut leaves: Vec<MerkleHash>,
     scratch: &mut ScanBuffers,
     progress: Option<&FileProgress<'_>>,
 ) -> io::Result<V3HashResult> {
-    let mut leaves = allocate_leaves(leaf_count)?;
     let mut content_matches = true;
     let batch_size = content_batch();
     let mut first = 0;
@@ -471,8 +473,21 @@ fn v3_batch_size(total: u64, workers: usize, ways: usize) -> usize {
     usize::try_from(total.div_ceil(workers * rounds)).expect("a batch is at most `ways` blocks")
 }
 
-/// Fallibly allocates the indexed v3 leaf array.
-fn allocate_leaves(leaf_count: usize) -> io::Result<Vec<MerkleHash>> {
+/// Fallibly allocates the indexed leaf array for [`hash_v3_file`] on a
+/// file of `actual_size` bytes.
+///
+/// The leaves, 32 bytes per block, are the only part of a v3 file ID that
+/// grows with the file. Allocating them before anything is read keeps a
+/// verifier that cannot hold them from mistaking that for a failed read.
+///
+/// # Errors
+///
+/// Returns [`io::ErrorKind::FileTooLarge`] when the block count does not
+/// fit in `usize`, and [`io::ErrorKind::OutOfMemory`] when the array
+/// cannot be reserved.
+pub(crate) fn v3_leaves(actual_size: u64) -> io::Result<Vec<MerkleHash>> {
+    let leaf_count = usize::try_from(actual_size.div_ceil(BLOCK_SIZE as u64))
+        .map_err(|_error| io::Error::new(io::ErrorKind::FileTooLarge, "too many v3 blocks"))?;
     let mut leaves = Vec::new();
     leaves
         .try_reserve_exact(leaf_count)
@@ -902,7 +917,7 @@ mod mocked_tests {
 
     use caf_format::{BLOCK_SIZE, ContentSeed, Digest, FileId, HEADER_SIZE, Header};
 
-    use super::{ScanBuffers, hash_file, hash_v3_file};
+    use super::{ScanBuffers, hash_file, hash_v3_file, v3_leaves};
     use crate::env::Env;
     use crate::progress::{FileProgress, ProgressCallback, ProgressTracker};
 
@@ -925,10 +940,26 @@ mod mocked_tests {
         )
         .expect("the header length is valid");
 
-        let error = hash_v3_file(&file, &header, 59, 1, &mut ScanBuffers::new(), None)
+        let leaves = v3_leaves(59).expect("one leaf is allocated");
+        let error = hash_v3_file(&file, &header, 59, leaves, 1, &mut ScanBuffers::new(), None)
             .err()
             .expect("stale short metadata is rejected");
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    /// The leaves for the largest possible file exceed the address space,
+    /// so allocating them fails with an error instead of aborting. At 32
+    /// bytes per MiB block, that is 512 TiB on a 64-bit target.
+    #[test]
+    fn v3_leaves_for_an_unaddressable_file_fail_cleanly() {
+        let error = v3_leaves(u64::MAX).expect_err("512 TiB of leaves cannot be reserved");
+        assert!(
+            matches!(
+                error.kind(),
+                io::ErrorKind::OutOfMemory | io::ErrorKind::FileTooLarge
+            ),
+            "{error:?}"
+        );
     }
 
     /// The width-one branch hashes on the calling thread and must report
@@ -965,6 +996,7 @@ mod mocked_tests {
             &file,
             &header,
             size,
+            v3_leaves(size).expect("three leaves are allocated"),
             1,
             &mut ScanBuffers::new(),
             Some(&file_progress),

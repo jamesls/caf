@@ -991,6 +991,129 @@ fn verify_reports_a_missing_root_marker_as_orphan_and_bad_roots() {
     );
 }
 
+/// Overwrites `len` bytes of `path` at `offset` with `0xFF`.
+fn corrupt(path: &Path, offset: u64, len: usize) {
+    use std::io::{Seek as _, SeekFrom, Write as _};
+
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .expect("data file is writable");
+    file.seek(SeekFrom::Start(offset)).expect("seek succeeds");
+    file.write_all(&vec![0xFF; len]).expect("write succeeds");
+}
+
+#[test]
+fn verify_reports_a_missing_aggregate_and_still_checks_every_file() {
+    let (dir, files) = store_with(&["--max-files", "2", "--file-size", "2048"]);
+    let all = dir.path().join(".metadata").join("all");
+    fs::remove_file(&all).expect("the aggregate is removable");
+    // The CLI prints the platform's own text for the missing file.
+    let missing = fs::read(&all).expect_err("the aggregate is gone");
+    corrupt(&files[0], 200, 100);
+
+    let output = verify(dir.path(), &[]);
+    assert_eq!(code(&output), 1);
+    let diagnostics = stderr(&output);
+    assert!(
+        diagnostics.contains("CORRUPTION: Invalid file ID"),
+        "{diagnostics}"
+    );
+    assert!(
+        diagnostics.contains(&format!(
+            "UNREADABLE: Cannot read store metadata {}: {missing}",
+            all.display()
+        )),
+        "{diagnostics}"
+    );
+    assert!(!diagnostics.contains("ERROR:"), "{diagnostics}");
+    let report = stdout(&output);
+    assert!(report.contains("CONTENT CORRUPTED"), "{report}");
+    assert!(report.contains("Verification failed"), "{report}");
+}
+
+/// The case that motivated fault-tolerant verification: one file the
+/// verifier cannot open no longer hides every other finding.
+#[cfg(unix)]
+#[test]
+fn verify_reports_an_unreadable_file_alongside_corruption() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let (dir, files) = store_with(&["--max-files", "6", "--file-size", "2048"]);
+    corrupt(&files[0], 200, 100);
+    let unreadable = &files[3];
+    fs::set_permissions(unreadable, fs::Permissions::from_mode(0o000)).expect("drop permissions");
+    if fs::read(unreadable).is_ok() {
+        eprintln!("skipping: running with CAP_DAC_OVERRIDE (root)");
+        return;
+    }
+
+    let serial = verify(dir.path(), &["--jobs", "1"]);
+    let parallel = verify(dir.path(), &["--jobs", "8"]);
+    fs::set_permissions(unreadable, fs::Permissions::from_mode(0o644))
+        .expect("restore permissions");
+    for output in [&serial, &parallel] {
+        assert_eq!(code(output), 1);
+        let diagnostics = stderr(output);
+        assert!(
+            diagnostics.contains("CORRUPTION: Invalid file ID"),
+            "{diagnostics}"
+        );
+        assert!(
+            diagnostics.contains(&format!(
+                "UNREADABLE: Cannot read file {}: Permission denied",
+                unreadable.display()
+            )),
+            "{diagnostics}"
+        );
+        assert!(!diagnostics.contains("ERROR:"), "{diagnostics}");
+        let report = stdout(output);
+        assert!(
+            report.contains("Error Analysis") && report.contains("CONTENT CORRUPTED"),
+            "{report}"
+        );
+        assert!(report.contains("Verification failed"), "{report}");
+    }
+    assert_eq!(stdout(&serial), stdout(&parallel));
+    assert_eq!(stderr(&serial), stderr(&parallel));
+}
+
+#[cfg(unix)]
+#[test]
+fn verify_reports_an_unlistable_directory_without_false_findings() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let (dir, files) = store_with(&["--max-files", "3", "--file-size", "1024"]);
+    let shard = files[1].parent().expect("data files live in shards");
+    fs::set_permissions(shard, fs::Permissions::from_mode(0o000)).expect("drop permissions");
+    if fs::read_dir(shard).is_ok() {
+        fs::set_permissions(shard, fs::Permissions::from_mode(0o755)).expect("restore");
+        eprintln!("skipping: running with CAP_DAC_OVERRIDE (root)");
+        return;
+    }
+
+    let output = verify(dir.path(), &[]);
+    fs::set_permissions(shard, fs::Permissions::from_mode(0o755)).expect("restore permissions");
+    assert_eq!(code(&output), 1);
+    let diagnostics = stderr(&output);
+    assert!(
+        diagnostics.contains(&format!(
+            "UNREADABLE: Cannot list directory {}: Permission denied",
+            shard.display()
+        )),
+        "{diagnostics}"
+    );
+    assert!(
+        diagnostics.contains("(files below it were not checked)"),
+        "{diagnostics}"
+    );
+    // The hidden file could be anyone's parent, child, or chain tip.
+    for absent in ["ORPHAN:", "Parent hash not found", "Chain tip not found"] {
+        assert!(!diagnostics.contains(absent), "{diagnostics}");
+    }
+    assert!(stdout(&output).contains("Verification failed"));
+}
+
 #[test]
 fn verify_jobs_matches_serial_output_exactly() {
     use std::io::{Seek as _, SeekFrom, Write as _};

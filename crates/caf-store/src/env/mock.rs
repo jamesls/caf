@@ -66,8 +66,8 @@ struct MockState {
     /// Positional writes whose byte range covers one of these offsets
     /// fail; see [`MockCtrl::fail_write_at`].
     write_failures: BTreeMap<u64, io::ErrorKind>,
-    /// Positional reads whose requested byte range covers one of these
-    /// offsets fail; see [`MockCtrl::fail_read_at`].
+    /// Positional and cursor reads whose requested byte range covers one
+    /// of these offsets fail; see [`MockCtrl::fail_read_at`].
     read_failures: BTreeMap<u64, io::ErrorKind>,
     /// Positional reads covering one of these offsets pause before they
     /// complete, allowing tests to scramble segment completion order.
@@ -83,6 +83,7 @@ struct MockState {
 enum ReadAction {
     Interrupt,
     Limit(usize),
+    Fail(io::ErrorKind),
 }
 
 #[derive(Debug)]
@@ -248,9 +249,24 @@ impl MockCtrl {
         self.lock().write_failures.insert(offset, kind);
     }
 
-    /// Fails positional reads covering `offset` with `kind`.
+    /// Fails every read that would return the byte at `offset` with
+    /// `kind`.
+    ///
+    /// Both positional reads and cursor reads (from the handle's current
+    /// position) are affected, so this models a bad sector that fails
+    /// however the file is read. The offset applies to every file, but
+    /// only a read of bytes that exist can reach it: a request that runs
+    /// past the end of a shorter file does not fail.
     pub fn fail_read_at(&self, offset: u64, kind: io::ErrorKind) {
         self.lock().read_failures.insert(offset, kind);
+    }
+
+    /// Makes only the next positional read fail with `kind`.
+    ///
+    /// This simulates a transient read error, such as one `EIO` from a
+    /// flaky disk, that rereading the same bytes would not see.
+    pub fn fail_next_read_at(&self, kind: io::ErrorKind) {
+        self.lock().read_actions.push_back(ReadAction::Fail(kind));
     }
 
     /// Delays positional reads covering `offset` by `duration`.
@@ -587,10 +603,11 @@ impl MockFile {
     /// Reads `buf` at `offset` without changing the cursor.
     pub(crate) fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
         let _activity = ActivityGuard::positional(&self.activity);
+        let readable = self.readable_len(offset, buf.len());
         let (limit, failure, panics, delay) = {
             let mut state = self.ctrl.lock();
             state.check_failure(&self.path)?;
-            let failure = state.read_failure_in(offset, buf.len() as u64);
+            let failure = state.read_failure_in(offset, readable);
             let panics = state.read_panics_in(offset, buf.len() as u64);
             let delay = state.read_delay_in(offset, buf.len() as u64);
             let limit = match state.read_actions.pop_front() {
@@ -601,6 +618,12 @@ impl MockFile {
                     ));
                 }
                 Some(ReadAction::Limit(bytes)) => bytes,
+                Some(ReadAction::Fail(kind)) => {
+                    return Err(io::Error::new(
+                        kind,
+                        format!("the mocked read at offset {offset} failed once"),
+                    ));
+                }
                 None => usize::MAX,
             };
             (limit, failure, panics, delay)
@@ -628,6 +651,14 @@ impl MockFile {
         Ok(take)
     }
 
+    /// How many of `requested` bytes at `offset` exist: the range an
+    /// injected read failure can affect.
+    fn readable_len(&self, offset: u64, requested: usize) -> u64 {
+        length_of(&self.data)
+            .saturating_sub(offset)
+            .min(requested as u64)
+    }
+
     fn check_writable(&self) -> io::Result<()> {
         if self.writable {
             Ok(())
@@ -643,6 +674,17 @@ impl MockFile {
 impl Read for MockFile {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let _activity = ActivityGuard::cursor(&self.activity);
+        let readable = self.readable_len(self.position, buf.len());
+        {
+            let mut state = self.ctrl.lock();
+            state.check_failure(&self.path)?;
+            if let Some(kind) = state.read_failure_in(self.position, readable) {
+                return Err(io::Error::new(
+                    kind,
+                    format!("the mocked read at offset {} failed", self.position),
+                ));
+            }
+        }
         let data = lock(&self.data);
         let Ok(start) = usize::try_from(self.position) else {
             return Ok(0);
